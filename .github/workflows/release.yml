@@ -1,0 +1,29 @@
+# Push a tag like v1.2.3 to test, build and draft a release. Publish the draft by hand.
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test
+        shell: powershell
+        run: .\tests\Run-Tests.ps1 -SkipDesktop
+      - name: Build
+        shell: powershell
+        run: .\build.ps1 -Tag $env:GITHUB_REF_NAME
+      - name: Draft release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = (Get-ChildItem dist -File).FullName
+          $extra = @()
+          if ($env:GITHUB_REF_NAME -like 'v0.*') { $extra += '--prerelease' }
+          gh release create $env:GITHUB_REF_NAME $files --draft --generate-notes --verify-tag @extra
+          exit $LASTEXITCODE

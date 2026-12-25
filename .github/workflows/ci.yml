@@ -1,0 +1,19 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test
+        shell: powershell
+        run: .\tests\Run-Tests.ps1 -SkipDesktop
+      - name: Build
+        shell: powershell
+        run: .\build.ps1

@@ -1,0 +1,28 @@
+name: Bug report
+description: Something didn't update, or Spotify looks wrong
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Output of -Status
+      description: |
+        In PowerShell, run
+        `powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\StaySpicy\StaySpicy.ps1" -Status`
+        It contains your Windows user name in file paths; replace it if you'd rather not share it.
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: manual
+    attributes:
+      label: Does running "spicetify restore backup apply" yourself work?
+      description: If not, the problem is probably in Spicetify itself.
+      options: ['Yes', 'No', "Haven't tried"]
+    validations:
+      required: true

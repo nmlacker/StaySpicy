@@ -1,0 +1,22 @@
+[package]
+name = "stayspicy"
+version = "0.9.0"
+edition = "2021"
+license = "MIT"
+description = "Status and settings window for StaySpicy"
+publish = false
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[features]
+# Keeps the window off-screen and out of focus for tests\Test-Window.ps1.
+test-window = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

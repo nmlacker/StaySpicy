@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Keeps Spicetify up to date and re-applies it whenever Spotify updates itself.
+  Keeps Spicetify, a Spotify version it supports, and StaySpicy itself up to date.
 
 .DESCRIPTION
   With no switches it does one check and exits; the scheduled task runs it that way.
@@ -11,9 +11,15 @@
   -Status     Show what the updater currently sees, plus recent log lines.
   -Now        Check immediately, ignoring the check interval and any retry delay.
   -Restore    Ask, then put normal Spotify back (what the notification button runs).
-  -Apply      Apply Spicetify now, also after a restore.
+  -TurnOff    Put normal Spotify back and leave it alone until -Apply (the window's switch).
+  -Apply      Turn Spicetify on and apply it now, also after a restore.
+  -Downgrade  Ask, then switch Spotify to the newest version Spicetify supports right away.
+  -AllowSpotifyUpdates  Use the newest Spotify from now on, supported or not.
+  -Yes        Skip the question of -Restore and -Downgrade.
+  -RestartNow With -Now: don't wait for music to stop.
   -KeepTrying Used by the scheduled task: if work has to wait, look again every few minutes.
   -Preview    Show what a check would do right now, without changing anything.
+  -Updating   Used by StaySpicy when it installs its own update.
 #>
 [CmdletBinding()]
 param(
@@ -22,7 +28,13 @@ param(
     [switch]$Status,
     [switch]$Now,
     [switch]$Restore,
+    [switch]$TurnOff,
     [switch]$Apply,
+    [switch]$Downgrade,
+    [switch]$AllowSpotifyUpdates,
+    [switch]$Yes,
+    [switch]$RestartNow,
+    [switch]$Updating,
     [switch]$KeepTrying,
     [switch]$Preview
 )
@@ -40,9 +52,13 @@ $StatePath      = Join-Path $DataDir 'state.json'
 $LogPath        = Join-Path $DataDir 'updater.log'
 $SettingsPath   = Join-Path $DataDir 'settings.json'
 $ReleaseApi     = 'https://api.github.com/repos/spicetify/cli/releases/latest'
+$SelfApi        = 'https://api.github.com/repos/nmlacker/StaySpicy/releases?per_page=10'   # not /latest, which skips pre-releases
+$SpotifyApi     = 'https://versions-spotify.robyrew.com/api/v2/releases'   # lists old Spotify installers
 $PrefsGraceMin  = 30
 $RetryMinutes   = 5
 $InstalledPath  = Join-Path $DataDir 'StaySpicy.ps1'
+$WindowPath     = Join-Path $DataDir 'StaySpicy.exe'   # optional: status and settings window
+$ShortcutPath   = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$AppName.lnk"
 $ProtocolKey    = "HKCU:\Software\Classes\$($AppName.ToLower())"
 $script:Pending = $false   # set when a check found work it has to come back for
 $SourceScript   = $PSCommandPath
@@ -70,8 +86,9 @@ function Write-Note($State, [string]$Message, [string]$Level = 'INFO') {
 function Get-Settings {
     $settings = [ordered]@{
         WhenSpotifyIsRunning = 'RestartIfIdle'
-        WhenSpotifyIsTooNew  = 'TryAnyway'
+        SpotifyVersion       = 'Supported'   # or Newest
         UpdateSpicetify      = $true
+        UpdateStaySpicy      = $true
         CheckEveryHours      = 6
         Notifications        = $true
     }
@@ -85,20 +102,29 @@ function Get-Settings {
         Write-Log "Unknown WhenSpotifyIsRunning value '$($settings.WhenSpotifyIsRunning)'; using WaitUntilClosed." 'WARN'
         $settings.WhenSpotifyIsRunning = 'WaitUntilClosed'
     }
-    if ('TryAnyway', 'WaitForSupport' -notcontains $settings.WhenSpotifyIsTooNew) {
-        Write-Log "Unknown WhenSpotifyIsTooNew value '$($settings.WhenSpotifyIsTooNew)'; using TryAnyway." 'WARN'
-        $settings.WhenSpotifyIsTooNew = 'TryAnyway'
+    if ('Supported', 'Newest' -notcontains $settings.SpotifyVersion) {
+        Write-Log "Unknown SpotifyVersion value '$($settings.SpotifyVersion)'; using Newest, which leaves Spotify alone." 'WARN'
+        $settings.SpotifyVersion = 'Newest'
     }
     $settings
 }
 
+function Save-Settings($Settings) { $Settings | ConvertTo-Json | Set-Content -LiteralPath $SettingsPath -Encoding UTF8 }
+
 function Get-State {
     $state = @{
         AppliedFingerprint = ''   # Spotify build we last saw patched
+        Seen               = $null      # what the last check found, for the StaySpicy window
+        LastCheckTicks     = [long]0
         NextCheckTicks     = [long]0
         LatestVersion      = ''; LatestUrl = ''; LatestSha256 = ''
         LatestMaxSpotify   = ''   # newest Spotify that release says it supports
         WarnedFor          = ''
+        HeldSpotify        = ''   # Spotify version whose updates are paused after a downgrade
+        BetterSpotify      = ''   # newer version that became supported while updates are paused
+        SwitchBlockedFor   = ''   # Spotify version that got past the pause; not switched again by itself
+        TurnedOff          = $false   # the user switched Spicetify off; only they switch it on again
+        LatestSelf         = ''; SelfCheckTicks = [long]0   # StaySpicy's own releases
         WaitForSupport     = $false   # the user restored a Spotify that was too new
         PrefsWaitKey       = ''; PrefsWaitTicks = [long]0
         LastNote           = ''
@@ -120,11 +146,18 @@ function Save-State($State) {
     Move-Item -LiteralPath "$StatePath.tmp" -Destination $StatePath -Force
 }
 
+# True once the time has come. A time further ahead than it could have been set means the PC's
+# clock was moved back since (common when dual-booting), so don't wait for it.
+function Test-Due([long]$Ticks, [double]$MaxHours) {
+    $now = Get-Date
+    $now.Ticks -ge $Ticks -or $Ticks -gt $now.AddHours($MaxHours).AddMinutes(1).Ticks
+}
+
 # Failed work is retried after 1h, 2h, 4h ... 24h, so a Spotify build that Spicetify
 # can't handle yet never turns into a restart loop.
 function Test-BackingOff($State, [string]$Key) {
     $f = $State.Failures | Where-Object { $_.Key -eq $Key } | Select-Object -First 1
-    [bool]($f -and (Get-Date).Ticks -lt [long]$f.RetryTicks)
+    [bool]($f -and -not (Test-Due $f.RetryTicks 24))
 }
 
 function Add-Failure($State, [string]$Key, [string]$Notice) {
@@ -135,7 +168,7 @@ function Add-Failure($State, [string]$Key, [string]$Notice) {
     $entry = [pscustomobject]@{ Key = $Key; Count = $count; RetryTicks = (Get-Date).AddHours($hours).Ticks }
     $State.Failures = @(@($State.Failures | Where-Object { $_.Key -ne $Key }) + $entry | Select-Object -Last 10)
     Write-Log "Will retry in $hours hour(s)." 'WARN'
-    if ($count -eq 1) { Show-Notification 'Spicetify needs a moment' "$Notice StaySpicy will keep retrying." }
+    if ($count -eq 1 -and $Notice) { Show-Notification 'Spicetify needs a moment' "$Notice StaySpicy will keep retrying." }
 }
 
 function Clear-Failure($State, [string]$Key) {
@@ -343,6 +376,20 @@ function Stop-Spotify($Spotify) {
     Start-Sleep -Milliseconds 500   # let Windows release file handles
 }
 
+# Whether an open Spotify may be closed now. If not, notes what is waiting.
+function Test-MayClose($State, $Spotify, $Settings, [string]$What) {
+    if ($RestartNow) { return $true }
+    $ok = switch ($Settings.WhenSpotifyIsRunning) {
+        'AlwaysRestart' { $true }
+        'RestartIfIdle' { Test-SpotifyIdle $Spotify }
+        default         { $false }
+    }
+    if ($ok) { return $true }
+    $script:Pending = $true
+    Write-Note $State "$What. Waiting until Spotify is $(if ($Settings.WhenSpotifyIsRunning -eq 'RestartIfIdle') { 'paused or closed' } else { 'closed' })."
+    $false
+}
+
 function Start-Spotify($Spotify) {
     $flags = @((Get-IniValue $Spotify.Config 'Setting' 'spotify_launch_flags') -split '\|' | Where-Object { $_ })
     if ($flags) { Start-Process -FilePath $Spotify.Exe -ArgumentList $flags }
@@ -379,11 +426,12 @@ function Set-LatestRelease($State, $Latest) {
 
 # Returns the newer version number, or nothing.
 function Get-AvailableUpdate($State, [string]$Current, [switch]$Now) {
-    if ($Now -or (Get-Date).Ticks -ge [long]$State.NextCheckTicks) {
+    if ($Now -or (Test-Due $State.NextCheckTicks 1)) {
         try {
             $latest = Get-LatestRelease
             Set-LatestRelease $State $latest
             $State.NextCheckTicks = (Get-Date).AddHours(1).Ticks   # don't ask GitHub again on every retry
+            Update-SpotifyHold $State
         } catch {
             # Common right after logon, before the network is up.
             Write-Note $State "Could not check for a Spicetify update; will try again. $($_.Exception.Message)" 'WARN'
@@ -497,18 +545,45 @@ function Restore-StockSpotify($State, $Spotify, [string]$Exe) {
 
 #endregion
 
+function Save-Seen($State) {
+    try {
+        $exe = Find-Spicetify
+        $spotify = Get-Spotify
+        $apps = if ($spotify.Installed) { Get-AppsState $spotify.Apps } else { '' }
+        $State.Seen = [pscustomobject]@{
+            StaySpicy = $Version
+            Off       = [bool]($State.TurnedOff -or ($apps -eq 'Stock' -and ($State.WaitForSupport -or $State.AppliedFingerprint -eq $spotify.Fingerprint)))
+            Spicetify = $(if ($exe) { "$(Get-SpicetifyVersion $exe)" } else { '' })
+            Spotify   = $(if ($spotify.Installed) { $spotify.Version } else { '' })
+            Applied   = ($apps -eq 'Applied')
+            TooNew    = (Test-SpotifyTooNew $State $spotify)
+            Held      = $State.HeldSpotify
+            Blocked   = [bool]($spotify.Version -and $State.SwitchBlockedFor -eq $spotify.Version)
+            Waiting   = [bool]$script:Pending
+        }
+    } catch { $State.Seen = $null }
+    $State.LastCheckTicks = (Get-Date).Ticks
+    Save-State $State
+}
+
 function Invoke-Updater([switch]$Now, [switch]$Apply) {
     $settings = Get-Settings
     $state = Get-State
+    if ($Apply) { $state.TurnedOff = $false }
     try {
         $exe = Find-Spicetify
         if (-not $exe) { Write-Note $state 'Spicetify is not installed; nothing to do.' 'WARN'; return }
         $spotify = Get-Spotify
         if ($spotify.IsStoreApp) { Write-Note $state 'The Microsoft Store version of Spotify is not supported. Install Spotify from spotify.com instead.' 'WARN'; return }
         if (-not $spotify.Installed) { Write-Note $state "Spotify was not found in $($spotify.Dir)." 'WARN'; return }
-        if (-not (Test-Path -LiteralPath $spotify.Prefs)) { Write-Note $state 'Spotify has not been opened yet; waiting for its first launch.'; return }
+        if (-not (Test-Path -LiteralPath $spotify.Prefs)) { $script:Pending = $true; Write-Note $state 'Spotify has not been opened yet; waiting for its first launch.'; return }
         $current = Get-SpicetifyVersion $exe
         if (-not $current) { Write-Note $state "Could not read a version number from $exe (development build?); leaving it alone." 'WARN'; return }
+
+        if ($state.HeldSpotify -and $state.HeldSpotify -ne $spotify.Version -and -not $Preview) {
+            Clear-SpotifyHold $state "it changed to $($spotify.Version) despite the pause."
+            if (Test-SpotifyTooNew $state $spotify) { $state.SwitchBlockedFor = $spotify.Version }   # don't fight over it
+        }
 
         # --- What needs doing? ---
         $update = Get-AvailableUpdate $state $current -Now:$Now
@@ -540,13 +615,25 @@ function Invoke-Updater([switch]$Now, [switch]$Apply) {
                 }
             }
         }
+        if ($state.TurnedOff) {
+            if ('Applied', 'Mixed' -contains $apps) { $state.TurnedOff = $false }   # applied by hand since
+            else { $leaveStock = $true; $patchReason = $null }
+        }
         $tooNew = Test-SpotifyTooNew $state $spotify
+        # Give the user a Spotify that Spicetify supports, unless they turned Spicetify off.
+        $isOff = $leaveStock -or ($apps -eq 'Stock' -and $state.WaitForSupport)
+        $wantSwitch = $settings.SpotifyVersion -eq 'Supported' -and -not $isOff -and ($tooNew -or $state.BetterSpotify) -and
+            $state.SwitchBlockedFor -ne $spotify.Version
+        if ($wantSwitch -and -not $update) {
+            if ((Invoke-SupportedSpotify $state $spotify $exe $settings -Now:$Now) -ne 'skipped') { return }
+            $wantSwitch = $false   # carry on with this Spotify
+        }
         $limits = "Spotify $($spotify.Version) is newer than Spicetify supports (up to $($state.LatestMaxSpotify))"
-        if ($tooNew -and -not $Apply -and $patchReason -and $apps -ne 'Applied' -and ($state.WaitForSupport -or $settings.WhenSpotifyIsTooNew -eq 'WaitForSupport')) {
+        if ($tooNew -and -not $Apply -and $patchReason -and $apps -ne 'Applied' -and $state.WaitForSupport) {
             Write-Note $state "$limits. Leaving it unpatched until a release supports it."
             $leaveStock = $true
             $patchReason = $null
-        } elseif ($tooNew -and $state.WarnedFor -ne $limits) {
+        } elseif ($tooNew -and -not $isOff -and -not $wantSwitch -and $state.WarnedFor -ne $limits) {
             Write-Log "$limits. If it looks broken, run: spicetify restore" 'WARN'
             $state.WarnedFor = $limits
         }
@@ -555,7 +642,7 @@ function Invoke-Updater([switch]$Now, [switch]$Apply) {
         $patchKey = "patch|$($spotify.Fingerprint)|$current"
         if ($patchReason -and -not $Now -and (Test-BackingOff $state $patchKey)) { $patchReason = $null }
         if (-not $update -and -not $patchReason) {
-            if ($Now) { Write-Log "Nothing to do. Spicetify $current, Spotify $($spotify.Version) ($apps)." }
+            if ($Now -or ($KeepTrying -and -not $script:Pending)) { Write-Log "Checked, nothing to do. Spicetify $current, Spotify $($spotify.Version) ($apps)." }
             return
         }
 
@@ -577,7 +664,7 @@ function Invoke-Updater([switch]$Now, [switch]$Apply) {
                 $state.PrefsWaitKey = $spotify.Fingerprint
                 $state.PrefsWaitTicks = (Get-Date).AddMinutes($PrefsGraceMin).Ticks
             }
-            if (-not $Now -and (Get-Date).Ticks -lt [long]$state.PrefsWaitTicks) {
+            if (-not $Now -and -not (Test-Due $state.PrefsWaitTicks ($PrefsGraceMin / 60))) {
                 Write-Note $state "$patchReason. Waiting for its first launch to finish."
                 $script:Pending = $true
                 return
@@ -599,17 +686,8 @@ function Invoke-Updater([switch]$Now, [switch]$Apply) {
         $running = @(Get-SpotifyProcess $spotify).Count -gt 0
         $needsClose = $running -and -not $leaveStock
         if ($needsClose) {
-            $ok = switch ($settings.WhenSpotifyIsRunning) {
-                'AlwaysRestart' { $true }
-                'RestartIfIdle' { Test-SpotifyIdle $spotify }
-                default         { $false }
-            }
-            if (-not $ok) {
-                $script:Pending = $true
-                $what = if ($update) { "Spicetify $update is ready" } else { $patchReason }
-                Write-Note $state "$what. Waiting until Spotify is $(if ($settings.WhenSpotifyIsRunning -eq 'RestartIfIdle') { 'paused or closed' } else { 'closed' })."
-                return
-            }
+            $what = if ($update) { "Spicetify $update is ready" } else { $patchReason }
+            if (-not (Test-MayClose $state $spotify $settings $what)) { return }
         }
 
         # --- Do it ---
@@ -626,6 +704,7 @@ function Invoke-Updater([switch]$Now, [switch]$Apply) {
                     if (-not $leaveStock) { Invoke-Patch $state $spotify $exe }
                     Clear-Failure $state $updateKey
                     Write-Log "Spicetify is now $update."
+                    if ($wantSwitch) { $script:Pending = $true }   # Spotify's version is next
                     Show-Notification "Spicetify updated to $update" $(if ($leaveStock) { 'Spotify was left unpatched.' } else { "Your customizations are applied.$advice" }) -OfferRestore:($tooNew -and -not $leaveStock)
                     Remove-Item -LiteralPath $rollback, (Join-Path $DataDir 'staging') -Recurse -Force -ErrorAction Ignore
                     return
@@ -653,23 +732,31 @@ function Invoke-Updater([switch]$Now, [switch]$Apply) {
         } finally {
             if ($needsClose -and -not (Get-SpotifyProcess $spotify)) { Write-Log 'Starting Spotify.'; Start-Spotify $spotify }
         }
-    } finally { if (-not $Preview) { Save-State $state } }
+    } finally { if (-not $Preview) { Save-Seen $state } }
 }
 
 #region Restore
 
-# Always asks: the button works through a link type that a web page could also open.
+# The notification's button always asks: it works through a link type that a web page could also open.
 function Confirm-Restore([string]$Text) {
+    if ($Yes) { return $true }
     Add-Type -AssemblyName System.Windows.Forms
     $owner = New-Object Windows.Forms.Form -Property @{ TopMost = $true }
     try { [Windows.Forms.MessageBox]::Show($owner, $Text, $AppName, 'YesNo', 'Question') -eq 'Yes' } finally { $owner.Dispose() }
 }
 
-function Invoke-Restore {
+# -ForGood is the window's switch: off stays off until it is switched on again.
+function Invoke-Restore([switch]$ForGood) {
     $state = Get-State
     try {
+        if ($ForGood) {
+            $state.TurnedOff = $true
+            Clear-SpotifyHold $state 'Spicetify was turned off.'
+            Write-Log 'Spicetify was turned off.'
+        }
         $exe = Find-Spicetify
         $spotify = Get-Spotify
+        if ($ForGood -and $spotify.Installed -and (Get-AppsState $spotify.Apps) -eq 'Stock') { return }
         if (-not $exe -or -not $spotify.Installed -or (Get-AppsState $spotify.Apps) -ne 'Applied') {
             Write-Log 'Restore: Spicetify is not applied, so there is nothing to undo.'
             Show-Notification 'Nothing to restore' 'Spicetify is not applied to Spotify right now.'
@@ -677,7 +764,7 @@ function Invoke-Restore {
         }
         $tooNew = Test-SpotifyTooNew $state $spotify
         $until = if ($tooNew) { "Spicetify supports Spotify $($spotify.Version)" } else { 'the next Spotify update' }
-        if (-not (Confirm-Restore "Put normal Spotify back?`n`nSpotify will close and reopen without your themes and extensions. They are kept, and StaySpicy will apply them again after $until.")) { return }
+        if (-not $ForGood -and -not (Confirm-Restore "Put normal Spotify back?`n`nSpotify will close and reopen without your themes and extensions. They are kept, and StaySpicy will apply them again after $until.")) { return }
 
         $running = @(Get-SpotifyProcess $spotify).Count -gt 0
         try {
@@ -690,6 +777,7 @@ function Invoke-Restore {
             }
             $state.AppliedFingerprint = $spotify.Fingerprint   # so stock Spotify is left alone...
             if ($tooNew) { $state.AppliedFingerprint = ''; $state.WaitForSupport = $true }   # ...or only until it is supported
+            if ($ForGood) { Write-Log 'Put normal Spotify back.'; return }
             Write-Log "Restored normal Spotify at your request, until $until."
             Show-Notification 'Normal Spotify is back' "StaySpicy will apply Spicetify again after $until."
         } catch {
@@ -698,7 +786,323 @@ function Invoke-Restore {
         } finally {
             if ($running -and -not (Get-SpotifyProcess $spotify)) { Start-Spotify $spotify }
         }
-    } finally { Save-State $state }
+    } finally { Save-Seen $state }
+}
+
+#endregion
+
+#region Keeping Spotify on a supported version
+
+function Get-ShortVersion([string]$Version) { if ($Version -match '^\d+\.\d+\.\d+') { [version]$Matches[0] } }
+
+# Spotify's Windows installers for this PC, newest first.
+function Get-SpotifyReleases {
+    $arch = switch ($env:PROCESSOR_ARCHITECTURE) { 'AMD64' { 'x64' } 'ARM64' { 'arm64' } default { 'x86' } }
+    $list = Invoke-RestMethod -Uri "${SpotifyApi}?platform=windows&arch=$arch&limit=100" -Headers @{ 'User-Agent' = 'StaySpicy' } -TimeoutSec 30
+    foreach ($r in $list.releases) {
+        $file = $r.artifacts | Where-Object { $_.platform -eq 'windows' -and $_.arch -eq $arch -and $_.format -eq 'exe' } | Select-Object -First 1
+        if (-not $file) { continue }
+        $url = if ($file.download) { "$($file.download.url)" } else { '' }
+        [pscustomobject]@{ Version = $r.version; FullVersion = $r.fullVersion; Url = $url; Sha256 = "$($file.sha256)"; SizeMB = [Math]::Round($file.size / 1MB) }
+    }
+}
+
+function Select-SpotifyRelease($Releases, [string]$Max) {
+    $Releases | Where-Object { $_ -and $_.Url -like 'https://*' -and (Get-ShortVersion $_.Version) -le [version]$Max } |
+        Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1
+}
+
+# The old installers come from a mirror, so this is what makes them safe to run: Windows confirms the
+# file is unmodified since Spotify signed it. The number is Spotify AB's company registration.
+function Test-SpotifySigned([string]$Path) {
+    $s = Get-AuthenticodeSignature -LiteralPath $Path
+    $s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match '(^|, )CN=Spotify AB(,|$)' -and $s.SignerCertificate.Subject -match 'SERIALNUMBER=556703-7485(,|$)'
+}
+
+# Unpacks without installing, so nothing changes until the result has been checked.
+function Expand-SpotifyInstaller([string]$Installer, [string]$Dir) {
+    $p = Start-Process -FilePath $Installer -ArgumentList "/extract `"$Dir`"" -PassThru
+    if (-not $p.WaitForExit(180000)) { $p.Kill(); throw 'The Spotify installer did not finish unpacking.' }
+}
+
+function Get-StagedSpotify($Release, [string]$Dir) {
+    # Already downloaded and checked, for instance while waiting for music to stop.
+    if ((Test-Path -LiteralPath "$Dir\ready.txt") -and (Get-Content -LiteralPath "$Dir\ready.txt") -eq $Release.FullVersion -and (Test-SpotifySigned "$Dir\files\Spotify.exe")) { return "$Dir\files" }
+    Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction Ignore
+    New-Item -ItemType Directory -Path "$Dir\files" -Force | Out-Null
+    $setup = "$Dir\SpotifySetup.exe"
+    Write-Log "Downloading Spotify $($Release.Version) ($($Release.SizeMB) MB)."
+    Save-ReleaseAsset $Release.Url $setup
+    if ($Release.Sha256 -and (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $Release.Sha256) { throw 'The Spotify download is damaged (checksum mismatch).' }
+    if (-not (Test-SpotifySigned $setup)) { throw 'The Spotify download is not signed by Spotify, so it was not used.' }
+    Expand-SpotifyInstaller $setup "$Dir\files"
+    $exe = "$Dir\files\Spotify.exe"
+    if (-not (Test-Path -LiteralPath $exe) -or (Get-AppsState "$Dir\files\Apps") -ne 'Stock') { throw 'The Spotify installer did not unpack as expected.' }
+    if (-not (Test-SpotifySigned $exe)) { throw 'The unpacked Spotify is not signed by Spotify, so it was not used.' }
+    $got = (Get-Item -LiteralPath $exe).VersionInfo.FileVersion
+    if ($got -ne $Release.Version) { throw "The download contains Spotify $got, expected $($Release.Version)." }
+    Remove-Item -LiteralPath $setup -Force
+    Set-Content -LiteralPath "$Dir\ready.txt" -Value $Release.FullVersion
+    "$Dir\files"
+}
+
+# Swaps Spotify's program files and leaves the login, settings and anything unfamiliar alone.
+# Moves only, so it can be undone if something is in the way.
+function Switch-SpotifyFiles([string]$From, [string]$To, [string]$Aside) {
+    New-Item -ItemType Directory -Path $Aside -Force | Out-Null
+    $new = @(Get-ChildItem -LiteralPath $From -Force)
+    $program = '.exe', '.dll', '.sig', '.pak', '.dat', '.bin', '.json', '.png', '.cfg'
+    $old = @(Get-ChildItem -LiteralPath $To -Force | Where-Object {
+        $new.Name -contains $_.Name -or 'Apps', 'locales' -contains $_.Name -or (-not $_.PSIsContainer -and $program -contains $_.Extension) })
+    $done = New-Object Collections.Stack
+    try {
+        foreach ($i in $old) { Move-Item -LiteralPath $i.FullName -Destination "$Aside\$($i.Name)"; $done.Push(@("$Aside\$($i.Name)", $i.FullName)) }
+        foreach ($i in $new) { Move-Item -LiteralPath $i.FullName -Destination "$To\$($i.Name)"; $done.Push(@("$To\$($i.Name)", $i.FullName)) }
+    } catch {
+        $why = $_.Exception.Message
+        while ($done.Count) { $m = $done.Pop(); Move-Item -LiteralPath $m[0] -Destination $m[1] -Force }
+        throw "Spotify's files could not be replaced, so nothing was changed. $why"
+    }
+}
+
+# Spicetify picks its patches by the version Spotify last ran as.
+function Set-PrefsVersion($Spotify, [string]$Version) {
+    $line = "app.last-launched-version=`"$Version`""
+    $lines = @([IO.File]::ReadAllLines($Spotify.Prefs) | Where-Object { $_ -notmatch '^\s*app\.last-launched-version\s*=' }) + $line
+    [IO.File]::WriteAllLines($Spotify.Prefs, [string[]]$lines, (New-Object Text.UTF8Encoding $false))
+}
+
+# Spotify saves its updates in this folder before installing them. Locking it pauses updates
+# without changing Spotify itself. (Spicetify's own "spotify-updates block" edits Spotify.exe,
+# which no longer contains the update address in recent versions.)
+function Set-SpotifyUpdatePause([bool]$Paused) {
+    $parent = Join-Path $env:LOCALAPPDATA 'Spotify'
+    $dir = Join-Path $parent 'Update'
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $icacls = "$env:WINDIR\System32\icacls.exe"
+    $ok = $true
+    if ($Paused) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        Get-ChildItem -LiteralPath $dir -Force | Remove-Item -Recurse -Force   # an update waiting to be installed
+        # Nothing can be added, and the folder can't be deleted or renamed to make a new one. Windows
+        # allows that through the parent as well, so it is refused there too; Spotify's other files
+        # carry their own permission to be deleted and are not affected.
+        $null = & $icacls $dir /deny "*${sid}:(WD,AD,DC,DE)"; $ok = $LASTEXITCODE -eq 0
+        $null = & $icacls $parent /deny "*${sid}:(DC)"; $ok = $ok -and $LASTEXITCODE -eq 0
+    } else {
+        foreach ($path in $parent, $dir) {
+            if (Test-Path -LiteralPath $path) { $null = & $icacls $path /remove:d "*$sid"; $ok = $ok -and $LASTEXITCODE -eq 0 }
+        }
+    }
+    if (-not $ok) { throw 'Windows did not accept the change to the Spotify update folder.' }
+}
+
+function Clear-SpotifyHold($State, [string]$Why) {
+    if (-not $State.HeldSpotify) { return }
+    Set-SpotifyUpdatePause $false
+    $State.HeldSpotify = $State.BetterSpotify = ''
+    Write-Log "Spotify can update itself again: $Why"
+}
+
+# Pauses Spotify's updates while its newest version is too new for Spicetify, so a working Spotify
+# isn't replaced by one that has to be switched back. Ends the pause once Spicetify has caught up.
+function Update-SpotifyHold($State) {
+    if ($Preview -or $State.TurnedOff -or -not $State.LatestMaxSpotify) { return }
+    try {
+        $spotify = Get-Spotify
+        if (-not $State.HeldSpotify -and ((Get-Settings).SpotifyVersion -ne 'Supported' -or (Test-SpotifyTooNew $State $spotify))) { return }
+        $releases = @(Get-SpotifyReleases)
+        $newest = $releases | Select-Object -First 1
+        if (-not $newest) { return }
+        if ((Get-ShortVersion $newest.Version) -le [version]$State.LatestMaxSpotify) {
+            if (-not $State.HeldSpotify) { return }
+            Clear-SpotifyHold $State "Spicetify now supports $($newest.Version)."
+            Show-Notification 'Spotify updates are back on' "Spicetify now supports the newest Spotify, $($newest.Version)."
+            return
+        }
+        if (-not $State.HeldSpotify) {
+            Set-SpotifyUpdatePause $true
+            $State.HeldSpotify = $spotify.Version
+            Write-Log "Paused Spotify's own updates: Spicetify does not support $($newest.Version) yet."
+        }
+        $best = Select-SpotifyRelease $releases $State.LatestMaxSpotify
+        $State.BetterSpotify = if ($best -and [version]$best.Version -gt [version]$State.HeldSpotify) { $best.Version } else { '' }
+    } catch { Write-Host "Could not check for a newer Spotify: $($_.Exception.Message)" }
+}
+
+# Closes Spotify if needed, swaps in the unpacked version, pauses updates and applies Spicetify.
+function Switch-Spotify($State, $Spotify, [string]$Exe, $Release, [string]$Work) {
+    $running = @(Get-SpotifyProcess $Spotify).Count -gt 0
+    try {
+        if ($running) { Write-Log 'Closing Spotify.'; Stop-Spotify $Spotify }
+        Switch-SpotifyFiles "$Work\files" $Spotify.Dir "$Work\previous"
+        Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction Ignore
+        Set-PrefsVersion $Spotify $Release.FullVersion
+        Write-Log "Switched Spotify from $($Spotify.Version) to $($Release.Version)."
+        $State.HeldSpotify = $Release.Version
+        $State.AppliedFingerprint = $State.BetterSpotify = $State.SwitchBlockedFor = $State.LastNote = ''
+        $State.WaitForSupport = $false
+        try { Set-SpotifyUpdatePause $true }
+        catch { $State.HeldSpotify = ''; Write-Log "Spotify's updates could not be paused, so it may update itself again. $($_.Exception.Message)" 'WARN' }
+        $Spotify = Get-Spotify
+        try {
+            Invoke-Patch $State $Spotify $Exe
+            Show-Notification 'Spicetify is ready' "Spotify is now $(Get-ShortVersion $Release.Version), the newest version Spicetify supports."
+        } catch {
+            Write-Log $_.Exception.Message 'ERROR'
+            Restore-StockSpotify $State $Spotify $Exe
+            Show-Notification "Spotify is now $(Get-ShortVersion $Release.Version)" 'Spicetify could not be applied yet. StaySpicy will keep retrying.'
+        }
+    } finally {
+        if ($running -and -not (Get-SpotifyProcess $Spotify)) { Write-Log 'Starting Spotify.'; Start-Spotify $Spotify }
+    }
+}
+
+# The automatic switch. Returns 'done', 'waiting', or 'skipped' to carry on with the Spotify that is there.
+function Invoke-SupportedSpotify($State, $Spotify, [string]$Exe, $Settings, [switch]$Now) {
+    $max = $State.LatestMaxSpotify
+    $key = "switch|$($Spotify.Version)|$max"
+    if (-not $Now -and (Test-BackingOff $State $key)) { return 'skipped' }
+    try {
+        $release = Select-SpotifyRelease (Get-SpotifyReleases) $max
+        if (-not $release -or $release.Version -eq $Spotify.Version) {
+            $State.BetterSpotify = ''
+            Write-Note $State "No download was found for Spotify $max or older."
+            return 'skipped'
+        }
+        if ($Preview) { Write-Host "Would switch Spotify from $($Spotify.Version) to $($release.Version)."; return 'done' }
+        if (-not (Test-SpotifySettled $Spotify)) { $script:Pending = $true; Write-Note $State 'Spotify is being installed or updated; waiting.'; return 'waiting' }
+        $work = Join-Path $DataDir 'spotify-download'
+        $null = Get-StagedSpotify $release $work   # everything slow happens while Spotify is still open
+        if ((Get-SpotifyProcess $Spotify) -and -not (Test-MayClose $State $Spotify $Settings "Spotify $($release.Version) is ready")) { return 'waiting' }
+        $null = Switch-Spotify $State $Spotify $Exe $release $work
+        Clear-Failure $State $key
+        'done'
+    } catch {
+        Write-Log "Could not switch Spotify: $($_.Exception.Message)" 'ERROR'
+        Add-Failure $State $key 'Spotify could not be switched to a supported version.'
+        'skipped'
+    }
+}
+
+# The same, right now because the user asked.
+function Invoke-Downgrade {
+    $state = Get-State
+    $work = Join-Path $DataDir 'spotify-download'
+    try {
+        $exe = Find-Spicetify
+        $spotify = Get-Spotify
+        if (-not $exe) { throw 'Spicetify is not installed.' }
+        if ($spotify.IsStoreApp -or -not $spotify.Installed -or -not (Test-Path -LiteralPath $spotify.Prefs)) { throw 'This needs Spotify from spotify.com, opened at least once.' }
+        Set-LatestRelease $state (Get-LatestRelease)
+        $max = $state.LatestMaxSpotify
+        if (-not $max) { throw 'Spicetify does not say which Spotify versions it supports.' }
+        if (-not (Test-SpotifyTooNew $state $spotify)) {
+            Write-Log "Spicetify already supports Spotify $($spotify.Version)."
+            Show-Notification 'Nothing to switch' "Spicetify already supports your Spotify, $($spotify.Version)."
+            return
+        }
+        $release = Select-SpotifyRelease (Get-SpotifyReleases) $max
+        if (-not $release) { throw "No download was found for Spotify $max or older." }
+        if (-not (Confirm-Restore ("Switch Spotify from $($spotify.Version) to $($release.Version)?`n`n" +
+            "Spotify will close and reopen. Its own updates, including security fixes, are paused until Spicetify supports the newest version."))) { return }
+        $settings = Get-Settings
+        $settings.SpotifyVersion = 'Supported'
+        Save-Settings $settings
+        $null = Get-StagedSpotify $release $work
+        $null = Switch-Spotify $state $spotify $exe $release $work
+    } catch {
+        Write-Log "Could not switch Spotify: $($_.Exception.Message)" 'ERROR'
+        Show-Notification 'Spotify was not switched' $_.Exception.Message
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Ignore
+        Save-Seen $state
+    }
+}
+
+function Invoke-AllowSpotifyUpdates {
+    $settings = Get-Settings
+    $settings.SpotifyVersion = 'Newest'
+    Save-Settings $settings
+    Remove-Item -LiteralPath (Join-Path $DataDir 'spotify-download') -Recurse -Force -ErrorAction Ignore
+    $state = Get-State
+    try { Clear-SpotifyHold $state 'you chose the newest version.' } finally { Save-Seen $state }
+}
+
+#endregion
+
+#region Updating StaySpicy itself
+
+# The newest published release, or nothing if there is none.
+function Get-LatestSelf {
+    try { $list = Invoke-RestMethod -Uri $SelfApi -Headers @{ 'User-Agent' = 'StaySpicy' } -TimeoutSec 30 }
+    catch [Net.WebException] {
+        if ($_.Exception.Response -is [Net.HttpWebResponse] -and [int]$_.Exception.Response.StatusCode -eq 404) { return }
+        throw
+    }
+    $release = $list | ForEach-Object { $_ } | Where-Object { $_.tag_name -match '^v\d+\.\d+\.\d+$' -and -not $_.draft } |
+        Sort-Object { [version]$_.tag_name.Substring(1) } -Descending | Select-Object -First 1
+    if (-not $release) { return }
+    $new = $release.tag_name.Substring(1)
+    $asset = $release.assets | Where-Object { $_.name -eq "StaySpicy-$new.zip" } | Select-Object -First 1
+    if (-not $asset -or "$($asset.digest)" -notmatch '^sha256:([0-9a-f]{64})$') { throw "Release $new has no download with a checksum." }
+    [pscustomobject]@{ Version = $new; Url = $asset.browser_download_url; Sha256 = $Matches[1] }
+}
+
+# Installs a newer StaySpicy, if there is one, and returns $true so that the new version takes over.
+# The new version installs itself; if that fails, the files from before are put back.
+function Update-Self([switch]$Now) {
+    if ($SourceScript -ne $InstalledPath -or -not (Get-Settings).UpdateStaySpicy) { return $false }
+    $state = Get-State
+    if (-not $Now -and -not (Test-Due $state.SelfCheckTicks 1)) { return $false }
+    try { $latest = Get-LatestSelf }
+    catch { Write-Host "Could not check for a StaySpicy update: $($_.Exception.Message)"; return $false }
+    if ($latest -and [version]$latest.Version -gt [version]$Version -and $Preview) { Write-Host "Would update StaySpicy $Version to $($latest.Version)." }
+    if ($Preview) { return $false }
+
+    $state.SelfCheckTicks = (Get-Date).AddHours(1).Ticks
+    $state.LatestSelf = if ($latest) { $latest.Version } else { '' }
+    $work = Join-Path $DataDir 'self-update'
+    $key = "self|$($state.LatestSelf)"
+    try {
+        if (-not $latest -or [version]$latest.Version -le [version]$Version) { return $false }
+        if (-not $Now -and (Test-BackingOff $state $key)) { return $false }
+
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Ignore
+        New-Item -ItemType Directory -Path "$work\previous" -Force | Out-Null
+        Save-ReleaseAsset $latest.Url "$work\StaySpicy.zip"
+        if ((Get-FileHash -LiteralPath "$work\StaySpicy.zip" -Algorithm SHA256).Hash -ne $latest.Sha256) { throw 'The download is damaged (checksum mismatch).' }
+        Expand-Archive -LiteralPath "$work\StaySpicy.zip" -DestinationPath "$work\new" -Force
+        $new = "$work\new\StaySpicy.ps1"
+        if (-not (Select-String -LiteralPath $new -Pattern "^\`$Version\s*=\s*'$([regex]::Escape($latest.Version))'" -Quiet)) { throw "The download is not version $($latest.Version)." }
+
+        Write-Log "Updating StaySpicy $Version to $($latest.Version)."
+        $files = @($InstalledPath, $WindowPath, (Join-Path $DataDir 'StaySpicy.ico') | Where-Object { Test-Path -LiteralPath $_ })
+        Copy-Item -LiteralPath $files -Destination "$work\previous"
+        $null = Invoke-Script $new '-Install', '-Updating'
+        if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $new).Hash -ne (Get-FileHash -LiteralPath $InstalledPath).Hash) {
+            foreach ($f in Get-ChildItem -LiteralPath "$work\previous") {
+                $to = Join-Path $DataDir $f.Name
+                if ((Test-Path -LiteralPath $to) -and (Get-FileHash -LiteralPath $to).Hash -eq (Get-FileHash -LiteralPath $f.FullName).Hash) { continue }
+                if ($to -eq $WindowPath) { Move-WindowAside }
+                Copy-Item -LiteralPath $f.FullName -Destination $to -Force
+            }
+            throw 'The new version could not be installed, so the current one was kept.'
+        }
+        Clear-Failure $state $key
+        return $true
+    } catch {
+        Write-Log "StaySpicy was not updated: $($_.Exception.Message)" 'ERROR'
+        Add-Failure $state $key ''   # nothing the user has to know about
+        return $false
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Ignore
+        Save-State $state
+    }
+}
+
+function Invoke-Script([string]$Path, [string[]]$Switches) {
+    & "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Path @Switches
 }
 
 #endregion
@@ -755,17 +1159,42 @@ function Install-Spicetify {
     Write-Log "Installed Spicetify $($state.LatestVersion)."
 }
 
+# An open window can't be overwritten or deleted, but it can be moved aside.
+function Move-WindowAside {
+    Remove-Item -Path "$WindowPath.old*" -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $WindowPath) { Move-Item -LiteralPath $WindowPath -Destination "$WindowPath.old$((Get-Date).Ticks)" }
+}
+
+# Copies the window next to the script and adds it to the Start menu.
+function Install-Window([string]$From) {
+    $exe = Join-Path $From 'StaySpicy.exe'
+    if ($From -eq $DataDir -or -not (Test-Path -LiteralPath $exe)) { return }
+    Move-WindowAside
+    Copy-Item -LiteralPath $exe -Destination $WindowPath -Force
+    Unblock-File -LiteralPath $WindowPath
+    $icon = Join-Path $DataDir 'StaySpicy.ico'
+    Copy-Item -LiteralPath (Join-Path $From 'StaySpicy.ico') -Destination $icon -Force
+    New-Item -ItemType Directory -Path (Split-Path -Parent $ShortcutPath) -Force | Out-Null
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($ShortcutPath)
+    $link.TargetPath = $WindowPath
+    $link.IconLocation = $icon
+    $link.Description = 'StaySpicy status and settings'
+    $link.Save()
+}
+
 function Install-Updater {
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
     if (-not (Find-Spicetify)) {
         try { Install-Spicetify } catch { throw "Spicetify could not be installed: $($_.Exception.Message)" }
     }
     $script = $InstalledPath
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue   # an older copy may be waiting to retry
+    # An older copy may be waiting to retry. During an update that copy is the one running this.
+    if (-not $Updating) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
     if ($SourceScript -ne $script) { Copy-Item -LiteralPath $SourceScript -Destination $script -Force }
     Unblock-File -LiteralPath $script
+    Install-Window (Split-Path -Parent $SourceScript)
     $settings = Get-Settings   # existing choices, plus defaults for anything new
-    $settings | ConvertTo-Json | Set-Content -LiteralPath $SettingsPath -Encoding UTF8
+    Save-Settings $settings
     $hours = [Math]::Max(0.25, [Math]::Min(24, [double]$settings.CheckEveryHours))
     New-Item -Path $ToastKey -Force | Out-Null   # gives notifications the right name
     Set-ItemProperty -LiteralPath $ToastKey -Name DisplayName -Value $AppName
@@ -784,6 +1213,9 @@ function Uninstall-Updater {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
     }
+    Clear-SpotifyHold (Get-State) 'StaySpicy is being removed.'
+    Get-Process StaySpicy -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$WindowPath*" } | ForEach-Object { $_.Kill(); $_.WaitForExit() }
+    if (Test-Path -LiteralPath $ShortcutPath) { Remove-Item -LiteralPath $ShortcutPath -Force }
     foreach ($key in $ToastKey, $ProtocolKey) { if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force } }
     if (Test-Path -LiteralPath $DataDir) { Remove-Item -LiteralPath $DataDir -Recurse -Force }
     Write-Host 'StaySpicy removed. Spicetify itself was not changed.'
@@ -798,10 +1230,13 @@ function Show-Status {
     [pscustomobject][ordered]@{
         'Updater'        = $Version
         'Scheduled task' = $(if ($task) { "$($task.State), last run $($info.LastRunTime)" } else { 'not installed' })
+        'Last check'     = $(if ($state.LastCheckTicks) { [datetime][long]$state.LastCheckTicks } else { 'never' })
         'Spicetify'      = $(if ($exe) { "$(Get-SpicetifyVersion $exe)  ($exe)" } else { 'not found' })
         'Latest release' = $(if ($state.LatestVersion) { $state.LatestVersion } else { 'not checked yet' })
         'Spotify'        = $(if ($spotify.Installed) { "$($spotify.Version), $(Get-AppsState $spotify.Apps)" } else { 'not found' })
         'Supported'      = $(if (-not $state.LatestMaxSpotify) { 'not checked yet' } elseif (Test-SpotifyTooNew $state $spotify) { "up to Spotify $($state.LatestMaxSpotify); yours is newer" } else { 'yes' })
+        'Turned off'     = [bool]$state.TurnedOff
+        'Spotify updates' = $(if ($state.HeldSpotify) { "paused at $($state.HeldSpotify)" } else { 'on' })
         'Log file'       = $LogPath
     } | Format-List | Out-Host
     if (Test-Path -LiteralPath $LogPath) { Get-Content -LiteralPath $LogPath -Tail 15 | Out-Host }
@@ -818,8 +1253,19 @@ function Invoke-Locked([int]$WaitMs, [scriptblock]$Action) {
     $mutex = New-Object Threading.Mutex $false, "Local\$AppName"
     $owned = $false
     try { $owned = $mutex.WaitOne($WaitMs) } catch [Threading.AbandonedMutexException] { $owned = $true }
-    if (-not $owned) { Write-Host 'StaySpicy is already busy; try again in a moment.'; return }
+    if (-not $owned) {
+        # A scheduled check looks again later, but someone who asked for something has to know.
+        $script:Pending = $true
+        if ($WaitMs) { throw 'StaySpicy is busy with something else. Try again in a few minutes.' }
+        return
+    }
     try { & $Action } finally { $mutex.ReleaseMutex() }
+}
+
+# A check someone asked for ends when its window closes, so if work is left waiting, let the
+# scheduled task finish it.
+function Start-WaitingWork {
+    if ($script:Pending -and -not $Preview) { Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
 }
 
 function Wait-BeforeRetry { Start-Sleep -Seconds ($RetryMinutes * 60) }
@@ -829,6 +1275,7 @@ function Wait-BeforeRetry { Start-Sleep -Seconds ($RetryMinutes * 60) }
 function Start-PatientCheck {
     while ($true) {
         $script:Pending = $false
+        if ((Invoke-Locked 0 { Update-Self }) -eq $true) { $null = Invoke-Script $InstalledPath '-KeepTrying'; return }
         Invoke-Locked 0 { Invoke-Updater }
         if (-not $script:Pending) { return }
         Wait-BeforeRetry
@@ -845,11 +1292,23 @@ try {
     if (Test-Elevated) { throw 'Do not run this as administrator. Use a normal PowerShell window.' }
 
     if ($Uninstall) { Invoke-Locked 120000 { Uninstall-Updater } }
-    elseif ($Install) { Invoke-Locked 120000 { Install-Updater; Invoke-Updater -Now } }
+    elseif ($Install -and $Updating) { Install-Updater }   # the version before this one holds the lock
+    elseif ($Install) { Invoke-Locked 120000 { Install-Updater; Invoke-Updater -Now }; Start-WaitingWork }
     elseif ($Restore) { Invoke-Locked 120000 { Invoke-Restore } }
-    elseif ($Apply) { Invoke-Locked 120000 { Invoke-Updater -Now -Apply } }
+    elseif ($TurnOff) { Invoke-Locked 120000 { Invoke-Restore -ForGood } }
+    elseif ($Apply) { Invoke-Locked 120000 { Invoke-Updater -Now -Apply }; Start-WaitingWork }
+    elseif ($Downgrade) { Invoke-Locked 120000 { Invoke-Downgrade } }
+    elseif ($AllowSpotifyUpdates) { Invoke-Locked 120000 { Invoke-AllowSpotifyUpdates } }
     elseif ($KeepTrying) { Start-PatientCheck }
-    else { Invoke-Locked $(if ($Now) { 120000 } else { 0 }) { Invoke-Updater -Now:($Now -or $Preview) } }
+    else {
+        $wait = if ($Now) { 120000 } else { 0 }
+        if (($Now -or $Preview) -and (Invoke-Locked $wait { Update-Self -Now }) -eq $true) {
+            $null = Invoke-Script $InstalledPath (@('-Now') + @(if ($RestartNow) { '-RestartNow' }))
+            exit $LASTEXITCODE
+        }
+        Invoke-Locked $wait { Invoke-Updater -Now:($Now -or $Preview) }
+        if ($Now) { Start-WaitingWork }
+    }
     exit 0
 } catch {
     if ($Install -or $Uninstall) { Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red }

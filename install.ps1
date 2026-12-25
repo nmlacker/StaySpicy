@@ -25,6 +25,8 @@
         # A separate process, so it works whatever this window's script policy or PowerShell version is.
         & "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File (Join-Path $temp 'StaySpicy.ps1') -Install
         if ($LASTEXITCODE -ne 0) { throw 'StaySpicy was not installed.' }
+        $window = Join-Path $env:LOCALAPPDATA 'StaySpicy\StaySpicy.exe'
+        if (Test-Path -LiteralPath $window) { Start-Process -FilePath $window }
     } catch {
         Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red   # no exit: that would close the user's window
     } finally {

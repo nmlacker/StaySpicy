@@ -65,21 +65,25 @@ $goodHash = (Get-FileHash "$bin\new.zip").Hash.ToLower()
 
 . $Script
 if ((Get-Command Get-LatestRelease).ScriptBlock.File -ne $Script) { throw 'functions not loaded' }
+$AppName = "StaySpicyTest$PID"   # a lock of its own, not shared with other groups or the installed copy
 $script:offer = '2.46.5'; $script:hash = $goodHash; $script:apiDown = $false; $script:downloads = 0
 function Get-LatestRelease { if ($script:apiDown) { throw 'offline' }; [pscustomobject]@{Version=$script:offer;Url='x';Sha256=$script:hash;MaxSpotify=$script:max} }
 # Never read the real media controls or pop up real notifications while testing.
 function Get-MediaState { $script:media }
 function Show-Notification($Title, $Text, [switch]$OfferRestore) { $script:toasts += "$Title | $Text$(if ($OfferRestore) { ' [Restore]' })" }
 # Never show the real question either.
+$realConfirm = ${function:Confirm-Restore}
 function Confirm-Restore($Text) { $script:asked = $Text; $script:answer }
 $script:media = 'Unknown'; $script:max = ''; $script:toasts = @()
+function Get-SpotifyReleases { $script:listing }   # empty unless a test fills it
+$script:listing = @()
 function Save-ReleaseAsset($Url,$OutFile) { $script:downloads++; Copy-Item "$bin\new.zip" $OutFile }
 
 function Set-Prefs($v) { Set-Content "$spot\prefs" "language=`"en`"`r`napp.last-launched-version=`"$v`"" -Encoding ASCII }
 function Stop-Fake { Get-Process Spotify -ea Ignore | ? { $_.Path -like "$root\*" } | Stop-Process -Force; Start-Sleep -Milliseconds 400 }
 function Start-Fake($title) { Set-Content "$spot\title.txt" $title -Encoding UTF8; Start-Process "$spot\Spotify.exe"; Start-Sleep -Milliseconds 1500 }
 function Reset {
-  Stop-Fake; $env:FAKE_FAIL = $null
+  Set-SpotifyUpdatePause $false; Stop-Fake; $env:FAKE_FAIL = $null
   Remove-Item $env:LOCALAPPDATA,$env:APPDATA -Recurse -Force -ea Ignore
   New-Item -ItemType Directory $live,"$spot\Apps","$env:APPDATA\spicetify\Backup" -Force | Out-Null
   Copy-Item "$bin\old\*" $live -Recurse; New-Item -ItemType Directory "$live\Themes\Mine" -Force | Out-Null; Set-Content "$live\Themes\Mine\user.css" 'mine'
@@ -88,7 +92,7 @@ function Reset {
   # decoy key must survive label edits; the fake reads the last section only
   (Get-Content $cfg) -ne 'version = decoy' | Set-Content $cfg -Encoding UTF8
   [IO.File]::WriteAllLines($cfg, [IO.File]::ReadAllLines($cfg), (New-Object Text.UTF8Encoding $false))
-  $script:offer = '2.46.5'; $script:hash = $goodHash; $script:apiDown = $false; $script:downloads = 0; $script:media = 'Unknown'; $script:max = ''; $script:toasts = @()
+  $script:offer = '2.46.5'; $script:hash = $goodHash; $script:apiDown = $false; $script:downloads = 0; $script:media = 'Unknown'; $script:max = ''; $script:toasts = @(); $script:listing = @()
 }
 function Update-SpotifyFake { Copy-Item "$bin\Spotify2.exe" "$spot\Spotify.exe" -Force; (Get-Item "$spot\Spotify.exe").LastWriteTime = Get-Date; Set-Content "$spot\Apps\xpui.spa" 'v2' }
 function Run([switch]$Now) { Invoke-Updater -Now:$Now 6>$null }
@@ -225,7 +229,7 @@ Check 'accepted without admin' $ok
 if ($Group -contains 14) {
 '14. The exact scheduled command, run for real'
 Reset; New-Item -ItemType Directory $DataDir -Force | Out-Null; Copy-Item $Script "$DataDir\StaySpicy.ps1"
-$s=Get-State; $s.NextCheckTicks=(Get-Date).AddDays(1).Ticks; Save-State $s; Set-Content $SettingsPath '{"Notifications":false}'
+$s=Get-State; $s.NextCheckTicks=(Get-Date).AddMinutes(30).Ticks; Save-State $s; Set-Content $SettingsPath '{"Notifications":false}'
 $p=Start-Process $a.Execute $a.Arguments -PassThru; $null=$p.Handle; $done=$p.WaitForExit(60000); Start-Sleep 1
 Check 'headless run patched Spotify' ($done -and (Patched) -eq '2.46.5'); "  exit code $($p.ExitCode)"
 }
@@ -250,8 +254,8 @@ Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; Run; Run
 Check 'default: patched' ((Get-AppsState "$spot\Apps") -eq 'Applied')
 Check 'warned once' (@(Select-String -Path $LogPath -Pattern 'newer than').Count -eq 1)
 Check 'notification says how to undo' ($script:toasts[-1] -match '\[Restore\]')
-Reset; Run; Set-Content $SettingsPath '{"WhenSpotifyIsTooNew":"WaitForSupport"}'; Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; $script:max = '1.3.8'; Skip-Hours 7; Run; Run
-Check 'WaitForSupport: left alone' ((Get-AppsState "$spot\Apps") -eq 'Mixed')
+Reset; $script:max = '1.3.8'; Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; Run; $script:answer = $true; Invoke-Restore 6>$null; Run
+Check 'turned off: left alone' ((Get-AppsState "$spot\Apps") -eq 'Stock')
 $script:offer = '2.46.7'; $script:max = '1.3.9'; Skip-Hours 7; Run
 Check 'patched once supported' ((Live) -eq '2.46.7' -and (Patched) -eq '2.46.7')
 }
@@ -272,6 +276,7 @@ Check 'preview says what it would do' ($said -match 'Would update Spicetify 2.46
 Check 'preview changes nothing' ((Live) -eq '2.46.5' -and @(Calls).Count -eq $calls -and $script:downloads -eq 0 -and (Get-Content $StatePath -Raw) -eq $state -and (Get-Content $LogPath -Raw) -eq $log)
 }
 if ($Group -contains 18) {
+$open = $null
 '18. One-line install, real scheduled task, uninstall (as "StaySpicyTest", with a temporary profile)'
 Reset
 $testTask = 'StaySpicyTest'; $home2 = "$env:LOCALAPPDATA\StaySpicyTest"; $key = 'HKCU:\Software\Classes\AppUserModelId\StaySpicyTest'
@@ -279,13 +284,17 @@ $testTask = 'StaySpicyTest'; $home2 = "$env:LOCALAPPDATA\StaySpicyTest"; $key = 
 $text = [IO.File]::ReadAllText($Script)
 foreach ($pair in @(
   @("= 'StaySpicy'      #", "= 'StaySpicyTest' #"), @("`$TaskName       = 'StaySpicy'", "`$TaskName       = 'StaySpicyTest'"),
-  @("'https://api.github.com/repos/spicetify/cli/releases/latest'", "'http://127.0.0.1:9/'"),
+  @("'https://api.github.com/repos/nmlacker/StaySpicy/releases?per_page=10'", "'$(([uri]"$root\releases.json").AbsoluteUri)'"),
+  @("'https://api.github.com/repos/spicetify/cli/releases/latest'", "'$(([uri]"$root\cli.json").AbsoluteUri)'"),
   @('Set-StrictMode -Version 2', "`$env:LOCALAPPDATA = '$env:LOCALAPPDATA'; `$env:APPDATA = '$env:APPDATA'`r`nSet-StrictMode -Version 2"))) {
   if (-not $text.Contains($pair[0])) { throw "test cannot find: $($pair[0])" }
   $text = $text.Replace($pair[0], $pair[1])
 }
+$cli = @{ tag_name = 'v2.46.5'; body = ''; assets = @('x64', 'arm64', 'x32' | ForEach-Object { @{ name = "spicetify-2.46.5-windows-$_.zip"; digest = "sha256:$goodHash"; browser_download_url = 'x' } }) }
+[IO.File]::WriteAllText("$root\cli.json", (ConvertTo-Json -Depth 5 $cli))   # like GitHub, without a byte order mark
 New-Item -ItemType Directory "$root\pkg", $home2 -Force | Out-Null
 [IO.File]::WriteAllText("$root\pkg\StaySpicy.ps1", $text, (New-Object Text.UTF8Encoding $true))
+Copy-Item "$env:WINDIR\System32\timeout.exe" "$root\pkg\StaySpicy.exe"; Set-Content "$root\pkg\StaySpicy.ico" 'icon'   # stands in for the window
 Compress-Archive "$root\pkg\*" "$root\StaySpicy-0.0.1.zip" -Force
 Set-Content "$home2\settings.json" '{"Notifications":false,"CheckEveryHours":7}'
 $script:digest = 'sha256:' + ('0' * 64)
@@ -303,19 +312,51 @@ Check 'also runs at logon' (@($task.Triggers | Where-Object { $_.CimClass.CimCla
 $link = 'HKCU:\Software\Classes\stayspicytest'; $command = (Get-ItemProperty "$link\shell\open\command" -ea Ignore).'(default)'
 Check 'restore button opens the installed script, ignoring the link text' ($command -like "*$home2\StaySpicy.ps1*-Restore" -and $command -notmatch '%')
   Check 'installed and patched straight away' ((Test-Path "$home2\StaySpicy.ps1") -and (Patched) -eq '2.46.5')
-  Check 'existing settings kept, new ones added' ((Get-Content "$home2\settings.json" -Raw | ConvertFrom-Json).Notifications -eq $false -and (Get-Content "$home2\settings.json" -Raw) -match 'WhenSpotifyIsTooNew')
+  Check 'existing settings kept, new ones added' ((Get-Content "$home2\settings.json" -Raw | ConvertFrom-Json).Notifications -eq $false -and (Get-Content "$home2\settings.json" -Raw) -match 'SpotifyVersion')
   Check 'notification name registered' ((Get-ItemProperty $key -ea Ignore).DisplayName -eq 'StaySpicyTest')
+  $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\StaySpicyTest.lnk"
+  Check 'window installed, in the Start menu' ((Test-Path $menu) -and (New-Object -ComObject WScript.Shell).CreateShortcut($menu).TargetPath -like '*\StaySpicyTest\StaySpicy.exe')
+  $open = Start-Process "$home2\StaySpicy.exe" '60 /nobreak' -PassThru -WindowStyle Hidden
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root\pkg\StaySpicy.ps1" -Install | Out-Null
+  Check 'installs over an open window' ($LASTEXITCODE -eq 0 -and -not $open.HasExited -and (Test-Path "$home2\StaySpicy.exe"))
   Check 'download cleaned up' (-not (Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'stayspicy-install-*'))
-  $s = Get-Content "$home2\state.json" -Raw | ConvertFrom-Json; $s.NextCheckTicks = (Get-Date).AddDays(1).Ticks; $s | ConvertTo-Json -Depth 4 | Set-Content "$home2\state.json" -Encoding UTF8
+  $s = Get-Content "$home2\state.json" -Raw | ConvertFrom-Json; $s.NextCheckTicks = (Get-Date).AddMinutes(30).Ticks; $s | ConvertTo-Json -Depth 4 | Set-Content "$home2\state.json" -Encoding UTF8
   Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; Start-ScheduledTask -TaskName $testTask
   $end = (Get-Date).AddSeconds(40); do { Start-Sleep 1 } until ((Get-AppsState "$spot\Apps") -eq 'Applied' -or (Get-Date) -gt $end)
   Check 'Task Scheduler run re-applied after an update' ((Get-AppsState "$spot\Apps") -eq 'Applied')
   $end = (Get-Date).AddSeconds(15); while ((Get-ScheduledTask -TaskName $testTask).State -eq 'Running' -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 500 }
   Check 'task finished cleanly' ((Get-ScheduledTaskInfo -TaskName $testTask).LastTaskResult -eq 0)
+
+  # StaySpicy updating itself, with the installed copy, the real task and an open window.
+  function Publish($v, $body, [switch]$BadHash) {
+    $p = "$root\rel-$v"; New-Item -ItemType Directory $p -Force | Out-Null
+    [IO.File]::WriteAllText("$p\StaySpicy.ps1", $body, (New-Object Text.UTF8Encoding $true)); Copy-Item "$env:WINDIR\System32\where.exe" "$p\StaySpicy.exe"; Set-Content "$p\StaySpicy.ico" "icon $v"
+    Compress-Archive "$p\*" "$root\StaySpicy-$v.zip" -Force
+    $h = if ($BadHash) { '0' * 64 } else { (Get-FileHash "$root\StaySpicy-$v.zip").Hash.ToLower() }
+    [IO.File]::WriteAllText("$root\releases.json", (ConvertTo-Json -Depth 5 @(@{ tag_name = 'v0.0.1'; draft = $false; assets = @() }, @{ tag_name = "v$v"; draft = $false; assets = @(@{ name = "StaySpicy-$v.zip"; digest = "sha256:$h"; browser_download_url = ([uri]"$root\StaySpicy-$v.zip").AbsoluteUri }) })))
+  }
+  function Installed { if ((Get-Content "$home2\StaySpicy.ps1" -Raw) -match "(?m)^\`$Version\s*=\s*'([\d.]+)'") { $Matches[1] } }
+  function Clear-SelfTimer { $s = Get-Content "$home2\state.json" -Raw | ConvertFrom-Json; $s.SelfCheckTicks = 0; $s.NextCheckTicks = (Get-Date).AddMinutes(30).Ticks; $s | ConvertTo-Json -Depth 4 | Set-Content "$home2\state.json" -Encoding UTF8 }
+  $as = { param($v) [regex]::Replace($text, "(?m)^\`$Version(\s*)= '[\d.]+'", "`$`$Version`$1= '$v'") }
+  Publish '9.0.0' (& $as '9.0.0') -BadHash; Clear-SelfTimer
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$home2\StaySpicy.ps1" -Now | Out-Null
+  Check 'self-update: damaged download refused' ((Installed) -eq $Version -and (Get-Content "$home2\updater.log" -Raw) -match 'StaySpicy was not updated: The download is damaged')
+  Publish '9.0.1' ((& $as '9.0.1').Replace('function Install-Updater {', "function Install-Updater {`r`n    Copy-Item -LiteralPath `$SourceScript -Destination `$InstalledPath -Force; throw 'broken release'")); Clear-SelfTimer
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$home2\StaySpicy.ps1" -Now | Out-Null
+  Check 'self-update: broken release, old one put back' ((Installed) -eq $Version -and (Get-Content "$home2\updater.log" -Raw) -match 'the current one was kept')
+  Publish '9.0.2' (& $as '9.0.2'); Clear-SelfTimer; Remove-Item "$spot\Apps\xpui" -Recurse -Force; Update-SpotifyFake; (Get-Item "$spot\Spotify.exe").LastWriteTime = (Get-Date).AddMinutes(-1)
+  Start-ScheduledTask -TaskName $testTask
+  $end = (Get-Date).AddSeconds(50); do { Start-Sleep 1 } until (((Installed) -eq '9.0.2' -and (Get-ScheduledTask -TaskName $testTask).State -ne 'Running') -or (Get-Date) -gt $end)
+  Check 'self-update: scheduled task installs the new version' ((Installed) -eq '9.0.2' -and (Get-Content "$home2\StaySpicy.ico") -eq 'icon 9.0.2')
+  Check 'self-update: which then does the check itself' ((Get-Content "$home2\state.json" -Raw | ConvertFrom-Json).Seen.StaySpicy -eq '9.0.2' -and (Get-AppsState "$spot\Apps") -eq 'Applied')
+  Check 'self-update: task still there, open window left alone, settings kept' ((Get-ScheduledTask -TaskName $testTask).Triggers[0].Repetition.Interval -eq 'PT7H' -and (Get-ScheduledTaskInfo -TaskName $testTask).LastTaskResult -eq 0 -and -not $open.HasExited -and -not (Test-Path "$home2\self-update"))
+  Clear-SelfTimer; $n = @(Select-String "$home2\updater.log" -Pattern 'Updating StaySpicy').Count; powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$home2\StaySpicy.ps1" -Now | Out-Null
+  Check 'self-update: nothing newer, nothing done' (@(Select-String "$home2\updater.log" -Pattern 'Updating StaySpicy').Count -eq $n)
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$home2\StaySpicy.ps1" -Uninstall | Out-Null
-  Check 'uninstall removes task, files and name' (-not (Get-ScheduledTask -TaskName $testTask -ea Ignore) -and -not (Test-Path $home2) -and -not (Test-Path $key) -and -not (Test-Path $link))
+  Check 'uninstall removes task, files and name' (-not (Get-ScheduledTask -TaskName $testTask -ea Ignore) -and -not (Test-Path $home2) -and -not (Test-Path $key) -and -not (Test-Path $link) -and -not (Test-Path $menu))
   Check 'uninstall leaves Spicetify applied' ((Live) -eq '2.46.5' -and (Get-AppsState "$spot\Apps") -eq 'Applied')
 } finally {
+  if ($open -and -not $open.HasExited) { $open.Kill() }
   if (Get-ScheduledTask -TaskName $testTask -ea Ignore) { Unregister-ScheduledTask -TaskName $testTask -Confirm:$false }
   foreach ($k in $key, 'HKCU:\Software\Classes\stayspicytest') { if (Test-Path $k) { Remove-Item $k -Recurse -Force } }
 }
@@ -338,6 +379,7 @@ Check 'supported Spotify: back after its next update' ((Get-AppsState "$spot\App
 Set-Prefs '1.3.9.200.other'; Invoke-Restore 6>$null
 Check 'works despite a stale backup label' ((Get-AppsState "$spot\Apps") -eq 'Stock')
 $script:asked = ''; Invoke-Restore 6>$null
+$Yes = $true; Check '-Yes skips the question' (& $realConfirm 'x'); $Yes = $false
 Check 'nothing to restore: does not ask' ($script:asked -eq '' -and $script:toasts[-1] -match 'Nothing to restore')
 
 '20. Keeps trying between the six-hourly checks'
@@ -387,8 +429,131 @@ Reset; $script:max = '1.3.7'; Run; $script:answer = $true; Invoke-Restore 6>$nul
 Check 'plain check respects the restore' ((Get-AppsState "$spot\Apps") -eq 'Stock')
 Invoke-Updater -Now -Apply 6>$null; Check '-Apply brings Spicetify back' ((Patched) -eq '2.46.5')
 $n = @(Calls).Count; Invoke-Updater -Now -Apply 6>$null; Check '-Apply when applied does nothing' (@(Calls).Count -eq $n)
+
+'24. PC clock moved back; checks leave a trace'
+Reset; Run; $script:offer = '2.46.7'; Skip-Hours -7; Run
+Check 'still looks for updates' ((Live) -eq '2.46.7')
+Reset; Run; Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; $env:FAKE_FAIL = 'all'; Run; $env:FAKE_FAIL = $null; Skip-Hours -30; Run
+Check 'still retries a failure' ((Get-AppsState "$spot\Apps") -eq 'Applied')
+$KeepTrying = $true; Run; $KeepTrying = $false
+Check 'scheduled check is logged' ((Get-Content $LogPath -Tail 1) -match 'Checked, nothing to do')
+Check 'last check time saved' (((Get-Date).Ticks - [long](Get-State).LastCheckTicks) -lt [TimeSpan]::FromMinutes(1).Ticks)
+
+'25. What the window reads'
+Reset; Remove-Item "$spot\prefs"; $script:Pending = $false; Run; Check 'Spotify never opened: keeps looking' ($script:Pending -and (Get-State).LastNote -match 'not been opened'); $script:Pending = $false
+Reset; $env:FAKE_FAIL = 'all'; Run; $env:FAKE_FAIL = $null; $seen = (Get-State).Seen; Check 'a failed patch is not called off' (-not $seen.Applied -and -not $seen.Off)
+Reset; $script:max = '1.3.7'; Run; $seen = (Get-State).Seen
+Check 'versions and state saved' ($seen.Spicetify -eq '2.46.5' -and $seen.Spotify -eq '1.3.8.100' -and $seen.Applied -and $seen.TooNew)
+$script:answer = $true; Invoke-Restore 6>$null
+Check 'updated after a restore' (-not (Get-State).Seen.Applied -and (Get-State).Seen.Off)
+}
+
+if ($Group -contains 26 -or $Group -contains 27 -or $Group -contains 28) {
+# Stand-ins for the version list, the download, unpacking and Spotify's signature.
+$realSigned = ${function:Test-SpotifySigned}
+function New-Listing($v, $url = 'https://x/y.exe') { [pscustomobject]@{ Version = $v; FullVersion = "$v.gabc"; Url = $url; Sha256 = ''; SizeMB = 1 } }
+function Test-SpotifySigned($Path) { $script:signed }
+function Expand-SpotifyInstaller($Installer, $Dir) { Copy-Item "$bin\Spotify1.exe" "$Dir\Spotify.exe"; New-Item -ItemType Directory "$Dir\Apps" | Out-Null; Set-Content "$Dir\Apps\xpui.spa" 'v1' }
+function Set-TooNew { Reset; $script:max = '1.3.8'; $script:signed = $true; $script:answer = $true; $script:asked = ''
+  $script:listing = @((New-Listing '1.3.9.200'), (New-Listing '1.3.8.100'), (New-Listing '1.3.7.50'))
+  Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; Set-Content "$spot\new-only.dll" 'x'; New-Item -ItemType Directory "$spot\Users\me" -Force | Out-Null; Set-Content "$spot\Users\me\login" 'secret'; if ($args[0] -ne 'auto') { New-Item -ItemType Directory $DataDir -Force | Out-Null; Set-Content $SettingsPath '{"SpotifyVersion":"Newest"}'; Run } }
+function Ver { (Get-Spotify).Version }
+$upd = "$env:LOCALAPPDATA\Spotify\Update"
+function Test-Paused { try { Set-Content "$upd\t.tmp" 'x' -ErrorAction Stop; Remove-Item "$upd\t.tmp"; $false } catch { $true } }
+
+}
+
+if ($Group -contains 26) {
+'26. Downgrading Spotify'
+Check 'picks the newest supported' ((Select-SpotifyRelease @((New-Listing '1.3.10.1'), (New-Listing '1.3.9.2039'), (New-Listing '1.3.9.2055'), (New-Listing '1.3.8.1')) '1.3.9').Version -eq '1.3.9.2055')
+Check 'skips ones without a safe link' ((Select-SpotifyRelease @((New-Listing '1.3.9.9' ''), (New-Listing '1.3.9.8' 'http://x'), (New-Listing '1.3.9.7')) '1.3.9').Version -eq '1.3.9.7')
+Check 'signature: rejects unsigned and other companies' (-not (& $realSigned "$bin\Spotify1.exe") -and -not (& $realSigned "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"))
+Set-TooNew; $script:answer = $false; Invoke-Downgrade 6>$null
+Check 'answering No changes nothing' ((Ver) -eq '1.3.9.200' -and $script:downloads -eq 0 -and $script:asked -match '1\.3\.9\.200 to 1\.3\.8\.100')
+$script:answer = $true; $script:signed = $false; Invoke-Downgrade 6>$null
+Check 'not signed by Spotify: refused' ((Ver) -eq '1.3.9.200' -and (Get-AppsState "$spot\Apps") -eq 'Applied' -and $script:toasts[-1] -match 'not signed')
+$script:signed = $true; New-Item -ItemType Directory $upd -Force | Out-Null; Set-Content "$upd\pending.exe" 'x'; Invoke-Downgrade 6>$null
+Check 'switched and patched' ((Ver) -eq '1.3.8.100' -and (Patched) -eq '2.46.5' -and (Get-PrefsVersion (Get-Spotify)) -eq '1.3.8.100.gabc')
+Check 'login and settings kept, newer files gone' ((Get-Content "$spot\Users\me\login") -eq 'secret' -and (Get-Content "$spot\prefs" -Raw) -match 'language="en"' -and -not (Test-Path "$spot\new-only.dll"))
+Check 'updates paused, waiting update dropped' ((Test-Paused) -and -not (Test-Path "$upd\pending.exe") -and (Get-State).Seen.Held -eq '1.3.8.100')
+$moved = $false; try { [IO.Directory]::Move($upd, "$upd-old"); $moved = $true } catch { }
+$deleted = $false; try { [IO.Directory]::Delete($upd, $true); $deleted = $true } catch { }
+Check 'the lock cannot be deleted or renamed away' (-not $moved -and -not $deleted -and (Test-Paused))
+$other = "$env:LOCALAPPDATA\Spotify\Cache"; New-Item -ItemType Directory $other | Out-Null; Set-Content "$other\x" 1; Remove-Item $other -Recurse -Force
+Check 'other Spotify files are not affected' (-not (Test-Path $other))
+Check 'download cleaned up' (-not (Test-Path "$DataDir\spotify-download"))
+$n = @(Calls).Count; Run -Now; Check 'later checks leave it alone' (@(Calls).Count -eq $n -and (Test-Paused))
+$script:max = '1.3.9'; Run -Now; Check 'updates resume once supported' (-not (Test-Paused) -and -not (Get-State).HeldSpotify)
+Invoke-Downgrade 6>$null; Check 'supported already: does nothing' ((Ver) -eq '1.3.8.100' -and $script:toasts[-1] -match 'Nothing to switch')
+
+Set-TooNew; $lock = [IO.File]::Open("$spot\Apps\xpui\patched.txt", 'Open', 'Read', 'None')
+try { Invoke-Downgrade 6>$null } finally { $lock.Close() }
+Check 'file in use: everything put back' ((Ver) -eq '1.3.9.200' -and (Get-AppsState "$spot\Apps") -eq 'Applied' -and (Test-Path "$spot\new-only.dll") -and $script:toasts[-1] -match 'nothing was changed')
+Set-TooNew; $env:FAKE_FAIL = 'all'; Invoke-Downgrade 6>$null; $env:FAKE_FAIL = $null
+Check 'and remembered as the choice' ((Get-Settings).SpotifyVersion -eq 'Supported')
+Check 'patch fails: working Spotify left behind' ((Ver) -eq '1.3.8.100' -and (Get-AppsState "$spot\Apps") -eq 'Stock')
+Run; Check 'and retried at the next check' ((Get-AppsState "$spot\Apps") -eq 'Applied')
+Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; Run
+Check 'updated anyway: no longer called paused' (-not (Get-State).HeldSpotify -and -not (Test-Paused) -and (Patched) -eq '2.46.5')
+Invoke-Downgrade 6>$null; Invoke-AllowSpotifyUpdates 6>$null; Check 'Newest: updates back on, and stays that way' (-not (Test-Paused) -and (Get-Settings).SpotifyVersion -eq 'Newest')
+
+}
+
+if ($Group -contains 27) {
+'27. Keeping Spotify on a supported version by itself'
+Set-TooNew auto; Run
+Check 'switched without being asked' ((Ver) -eq '1.3.8.100' -and (Patched) -eq '2.46.5' -and (Test-Paused) -and $script:asked -eq '')
+Check 'one notification' ($script:toasts.Count -eq 1 -and $script:toasts[0] -match 'Spotify is now 1\.3\.8,')
+$n = @(Calls).Count; Run; Run -Now; Check 'then nothing more to do' (@(Calls).Count -eq $n -and $script:downloads -eq 1)
+Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; Run; Run
+Check 'got past the pause: patched, not fought over' ((Ver) -eq '1.3.9.200' -and (Patched) -eq '2.46.5' -and $script:downloads -eq 1 -and (Get-State).Seen.Blocked)
+Invoke-Downgrade 6>$null; Check 'asking again still works' ((Ver) -eq '1.3.8.100' -and -not (Get-State).Seen.Blocked)
+
+Set-TooNew auto; $script:media = 'Playing'; Start-Fake 'Artist - Song'; Run; Run
+Check 'music playing: waits, downloads once' ((Ver) -eq '1.3.9.200' -and $script:Pending -and $script:downloads -eq 1 -and (Get-State).LastNote -match '1\.3\.8\.100 is ready\. Waiting until Spotify is paused')
+$script:Pending = $false; Stop-Fake; Run; Check 'switched once closed, same download' ((Ver) -eq '1.3.8.100' -and $script:downloads -eq 1 -and -not (Test-Path "$DataDir\spotify-download"))
+
+Set-TooNew auto; $script:signed = $false; Run
+Check 'bad download: Spicetify applied to what is there' ((Ver) -eq '1.3.9.200' -and (Patched) -eq '2.46.5'); $n = $script:downloads; Run
+Check 'and not downloaded over and over' ($script:downloads -eq $n)
+Set-TooNew auto; Run; Invoke-Restore 6>$null; Update-SpotifyFake; Remove-Item "$spot\Apps\xpui" -Recurse -Force -ea Ignore
+Set-TooNew; Invoke-Restore 6>$null; Set-Content $SettingsPath '{}'; Run
+Check 'Spicetify turned off: Spotify not switched' ((Ver) -eq '1.3.9.200' -and (Get-AppsState "$spot\Apps") -eq 'Stock' -and $script:downloads -eq 0)
+Invoke-Updater -Now -Apply 6>$null; Check 'turned back on: switched and applied' ((Ver) -eq '1.3.8.100' -and (Patched) -eq '2.46.5')
+
+# 1.3.9 becomes supported while 1.3.10 is already out.
+function Expand-SpotifyInstaller($Installer, $Dir) { Copy-Item "$bin\Spotify2.exe" "$Dir\Spotify.exe"; New-Item -ItemType Directory "$Dir\Apps" | Out-Null; Set-Content "$Dir\Apps\xpui.spa" 'v2' }
+$script:listing = @((New-Listing '1.3.10.1')) + $script:listing; $script:max = '1.3.9'; Skip-Hours 7; Run
+Check 'moves up when a newer one is supported' ((Ver) -eq '1.3.9.200' -and (Patched) -eq '2.46.5' -and (Test-Paused))
+$script:listing = $script:listing[1..3]; Skip-Hours 7; Run
+Check 'newest supported: Spotify updates itself again' (-not (Test-Paused))
+}
+
+if ($Group -contains 28) {
+'28. Turning Spicetify off, and pausing Spotify before it updates'
+Reset; $script:max = '1.3.8'; $script:listing = @((New-Listing '1.3.9.200'), (New-Listing '1.3.8.100')); Run
+Check 'supported Spotify is kept from updating' ((Test-Paused) -and (Get-State).Seen.Held -eq '1.3.8.100' -and $script:downloads -eq 0 -and (Patched) -eq '2.46.5')
+$script:asked = ''; Invoke-Restore -ForGood 6>$null
+Check 'off: normal Spotify, free to update, no question' ((Get-AppsState "$spot\Apps") -eq 'Stock' -and -not (Test-Paused) -and $script:asked -eq '' -and (Get-State).Seen.Off)
+Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; $script:offer = '2.46.7'; $script:max = '1.3.9'; Skip-Hours 7; Run; Run -Now
+Check 'stays off after updates to both' ((Get-AppsState "$spot\Apps") -eq 'Stock' -and (Live) -eq '2.46.7' -and (Get-State).Seen.Off -and $script:downloads -eq 1)
+Invoke-Updater -Now -Apply 6>$null; Check 'on again' ((Patched) -eq '2.46.7' -and -not (Get-State).Seen.Off)
+Invoke-Restore -ForGood 6>$null; & "$live\spicetify.exe" -n backup apply | Out-Null; Run
+Check 'applied by hand counts as on' (-not (Get-State).TurnedOff -and (Patched) -eq '2.46.7')
+Reset; $env:FAKE_FAIL = 'all'; Run; $env:FAKE_FAIL = $null; Invoke-Restore -ForGood 6>$null; Skip-Hours 2; Run
+Check 'off also ends retries' ((Get-AppsState "$spot\Apps") -eq 'Stock')
+Reset; Set-Content "$spot\title.txt" ''; Run; Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; $script:media = 'Playing'; Start-Fake 'Artist - Song'; Run
+$held = (Get-AppsState "$spot\Apps") -eq 'Mixed'; $RestartNow = $true; Run -Now; $RestartNow = $false
+Check '-RestartNow does not wait for music' ($held -and (Get-AppsState "$spot\Apps") -eq 'Applied')
+$mutex = New-Object Threading.Mutex $false, "Local\$AppName"
+$busy = Start-Job { $m = New-Object Threading.Mutex $false, "Local\$using:AppName"; [void]$m.WaitOne(); 'ready'; Start-Sleep 20 }
+while (-not (Receive-Job $busy -Keep)) { Start-Sleep -Milliseconds 100 }
+$said = ''; try { Invoke-Locked 300 { 'ran' } } catch { $said = "$_" }; $script:Pending = $false; $quiet = Invoke-Locked 0 { 'ran' }; $again = $script:Pending; $script:Pending = $false
+Stop-Job $busy; Remove-Job $busy -Force; $mutex.Dispose()
+Check 'busy: says so when asked, looks again later when scheduled' ($said -match 'busy' -and -not $quiet -and $again)
 }
 } finally {
+  Set-SpotifyUpdatePause $false
   Stop-Fake
   Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -8,15 +8,21 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - name: Test
         shell: powershell
         run: .\tests\Run-Tests.ps1 -SkipDesktop
-      - name: Build
+      - name: Build the window
+        working-directory: app
         shell: powershell
-        run: .\build.ps1 -Tag $env:GITHUB_REF_NAME
+        run: cargo test --locked; if ($LASTEXITCODE) { exit $LASTEXITCODE }; cargo build --release --locked; exit $LASTEXITCODE
+        env:
+          RUSTFLAGS: -Ctarget-feature=+crt-static   # no Visual C++ runtime needed
+      - name: Build the zip
+        shell: powershell
+        run: .\build.ps1 -Tag $env:GITHUB_REF_NAME -Exe app\target\release\stayspicy.exe
       - name: Draft release
         shell: powershell
         env:

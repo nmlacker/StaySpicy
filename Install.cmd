@@ -6,5 +6,6 @@ if not exist "%~dp0StaySpicy.ps1" (
 )
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0StaySpicy.ps1" -Install
 set RESULT=%ERRORLEVEL%
-pause
+if not "%RESULT%"=="0" pause
+if "%RESULT%"=="0" if exist "%LOCALAPPDATA%\StaySpicy\StaySpicy.exe" start "" "%LOCALAPPDATA%\StaySpicy\StaySpicy.exe"
 exit /b %RESULT%

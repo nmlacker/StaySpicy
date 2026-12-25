@@ -6,9 +6,13 @@
   With no switches it does one check and exits; the scheduled task runs it that way.
 
   -Install    Copy to %LOCALAPPDATA%\StaySpicy and schedule it (no admin needed).
+              Installs Spicetify first if it is missing, or updates it if it is old.
   -Uninstall  Remove the scheduled task and the installed files. Spicetify is left alone.
   -Status     Show what the updater currently sees, plus recent log lines.
   -Now        Check immediately, ignoring the check interval and any retry delay.
+  -Restore    Ask, then put normal Spotify back (what the notification button runs).
+  -Apply      Apply Spicetify now, also after a restore.
+  -KeepTrying Used by the scheduled task: if work has to wait, look again every few minutes.
   -Preview    Show what a check would do right now, without changing anything.
 #>
 [CmdletBinding()]
@@ -17,6 +21,9 @@ param(
     [switch]$Uninstall,
     [switch]$Status,
     [switch]$Now,
+    [switch]$Restore,
+    [switch]$Apply,
+    [switch]$KeepTrying,
     [switch]$Preview
 )
 
@@ -34,6 +41,10 @@ $LogPath        = Join-Path $DataDir 'updater.log'
 $SettingsPath   = Join-Path $DataDir 'settings.json'
 $ReleaseApi     = 'https://api.github.com/repos/spicetify/cli/releases/latest'
 $PrefsGraceMin  = 30
+$RetryMinutes   = 5
+$InstalledPath  = Join-Path $DataDir 'StaySpicy.ps1'
+$ProtocolKey    = "HKCU:\Software\Classes\$($AppName.ToLower())"
+$script:Pending = $false   # set when a check found work it has to come back for
 $SourceScript   = $PSCommandPath
 $ToastKey       = "HKCU:\Software\Classes\AppUserModelId\$AppName"
 
@@ -61,8 +72,7 @@ function Get-Settings {
         WhenSpotifyIsRunning = 'RestartIfIdle'
         WhenSpotifyIsTooNew  = 'TryAnyway'
         UpdateSpicetify      = $true
-        UpdateCheckHours     = 6
-        CheckEveryMinutes    = 5
+        CheckEveryHours      = 6
         Notifications        = $true
     }
     if (Test-Path -LiteralPath $SettingsPath) {
@@ -89,6 +99,7 @@ function Get-State {
         LatestVersion      = ''; LatestUrl = ''; LatestSha256 = ''
         LatestMaxSpotify   = ''   # newest Spotify that release says it supports
         WarnedFor          = ''
+        WaitForSupport     = $false   # the user restored a Spotify that was too new
         PrefsWaitKey       = ''; PrefsWaitTicks = [long]0
         LastNote           = ''
         Failures           = @()  # { Key, Count, RetryTicks }
@@ -132,14 +143,18 @@ function Clear-Failure($State, [string]$Key) {
 }
 
 # A notification is a courtesy: if Windows can't show it, the update still counts.
-function Show-Notification([string]$Title, [string]$Text) {
+function Show-Notification([string]$Title, [string]$Text, [switch]$OfferRestore) {
     if ($Preview -or -not (Get-Settings).Notifications) { return }
     try {
         $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
         $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
         $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-        $xml.LoadXml(('<toast><visual><binding template="ToastGeneric"><text>{0}</text><text>{1}</text></binding></visual><audio silent="true"/></toast>' -f
-            [Security.SecurityElement]::Escape($Title), [Security.SecurityElement]::Escape($Text)))
+        $buttons = ''
+        if ($OfferRestore) {
+            $buttons = '<actions><action content="Restore Spotify" activationType="protocol" arguments="{0}:restore"/><action content="Looks fine" activationType="system" arguments="dismiss"/></actions>' -f $AppName.ToLower()
+        }
+        $xml.LoadXml(('<toast duration="{3}"><visual><binding template="ToastGeneric"><text>{0}</text><text>{1}</text></binding></visual>{2}<audio silent="true"/></toast>' -f
+            [Security.SecurityElement]::Escape($Title), [Security.SecurityElement]::Escape($Text), $buttons, $(if ($OfferRestore) { 'long' } else { 'short' })))
         $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($AppName).Show($toast)
     } catch { Write-Log "Could not show a notification: $($_.Exception.Message)" 'WARN' }
@@ -355,16 +370,24 @@ function Save-ReleaseAsset([string]$Url, [string]$OutFile) {
     Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec 300 -Headers @{ 'User-Agent' = 'StaySpicy' }
 }
 
+function Set-LatestRelease($State, $Latest) {
+    $State.LatestVersion = $Latest.Version
+    $State.LatestUrl = $Latest.Url
+    $State.LatestSha256 = $Latest.Sha256
+    $State.LatestMaxSpotify = $Latest.MaxSpotify
+}
+
 # Returns the newer version number, or nothing.
-function Get-AvailableUpdate($State, $Settings, [string]$Current, [switch]$Now) {
+function Get-AvailableUpdate($State, [string]$Current, [switch]$Now) {
     if ($Now -or (Get-Date).Ticks -ge [long]$State.NextCheckTicks) {
         try {
             $latest = Get-LatestRelease
-            $State.LatestVersion = $latest.Version; $State.LatestUrl = $latest.Url; $State.LatestSha256 = $latest.Sha256; $State.LatestMaxSpotify = $latest.MaxSpotify
-            $State.NextCheckTicks = (Get-Date).AddHours([double]$Settings.UpdateCheckHours).Ticks
+            Set-LatestRelease $State $latest
+            $State.NextCheckTicks = (Get-Date).AddHours(1).Ticks   # don't ask GitHub again on every retry
         } catch {
-            Write-Log "Could not check for a Spicetify update, trying again in 30 minutes. $($_.Exception.Message)" 'WARN'
-            $State.NextCheckTicks = (Get-Date).AddMinutes(30).Ticks
+            # Common right after logon, before the network is up.
+            Write-Note $State "Could not check for a Spicetify update; will try again. $($_.Exception.Message)" 'WARN'
+            $script:Pending = $true
         }
     }
     if ($State.LatestVersion -and [version]$State.LatestVersion -gt [version]$Current) { $State.LatestVersion }
@@ -423,25 +446,28 @@ function Undo-Release([string]$Exe, [string]$Rollback) {
 
 #region Patching Spotify
 
+# Spicetify labels its backup with the version Spotify last *launched* as. Patch before the first
+# launch of a new build and the label goes stale, after which Spicetify refuses to restore. If this
+# is the very build we patched, the backup is right: fix the label.
+function Repair-BackupLabel($State, $Spotify) {
+    if (-not (Test-BackupExists)) {
+        throw 'Spotify is patched but Spicetify has no backup of the original. Reinstall Spotify, and the updater will take it from there.'
+    }
+    $prefsVersion = Get-PrefsVersion $Spotify
+    $label = Get-IniValue $Spotify.Config 'Backup' 'version'
+    if ($label -eq $prefsVersion) { return }
+    if ($State.AppliedFingerprint -ne $Spotify.Fingerprint) {
+        throw "Spicetify's backup ($label) does not match Spotify ($prefsVersion). Reinstall Spotify, and the updater will take it from there."
+    }
+    Write-Log "Correcting stale backup label $label to $prefsVersion."
+    Set-IniValue $Spotify.Config 'Backup' 'version' $prefsVersion
+}
+
 function Invoke-Patch($State, $Spotify, [string]$Exe) {
     $version = Get-SpicetifyVersion $Exe
     $steps = @('backup', 'apply')
     if ((Get-AppsState $Spotify.Apps) -eq 'Applied') {
-        if (-not (Test-BackupExists)) {
-            throw 'Spotify is patched but Spicetify has no backup of the original. Reinstall Spotify, and the updater will take it from there.'
-        }
-        # Spicetify labels its backup with the version Spotify last *launched* as. Patch before
-        # the first launch of a new build and the label goes stale, after which Spicetify refuses
-        # to restore. If this is the very build we patched, the backup is right: fix the label.
-        $prefsVersion = Get-PrefsVersion $Spotify
-        $label = Get-IniValue $Spotify.Config 'Backup' 'version'
-        if ($label -ne $prefsVersion) {
-            if ($State.AppliedFingerprint -ne $Spotify.Fingerprint) {
-                throw "Spicetify's backup ($label) does not match Spotify ($prefsVersion). Reinstall Spotify, and the updater will take it from there."
-            }
-            Write-Log "Correcting stale backup label $label to $prefsVersion."
-            Set-IniValue $Spotify.Config 'Backup' 'version' $prefsVersion
-        }
+        Repair-BackupLabel $State $Spotify
         $steps = @('restore') + $steps
     }
 
@@ -455,6 +481,7 @@ function Invoke-Patch($State, $Spotify, [string]$Exe) {
         throw "spicetify $($steps -join ' ') failed (exit code $($r.ExitCode), Spotify is now $after)."
     }
     $State.AppliedFingerprint = $Spotify.Fingerprint
+    $State.WaitForSupport = $false
     Write-Log "Applied Spicetify $version to Spotify $($Spotify.Version)."
 }
 
@@ -470,7 +497,7 @@ function Restore-StockSpotify($State, $Spotify, [string]$Exe) {
 
 #endregion
 
-function Invoke-Updater([switch]$Now) {
+function Invoke-Updater([switch]$Now, [switch]$Apply) {
     $settings = Get-Settings
     $state = Get-State
     try {
@@ -484,7 +511,7 @@ function Invoke-Updater([switch]$Now) {
         if (-not $current) { Write-Note $state "Could not read a version number from $exe (development build?); leaving it alone." 'WARN'; return }
 
         # --- What needs doing? ---
-        $update = Get-AvailableUpdate $state $settings $current -Now:$Now
+        $update = Get-AvailableUpdate $state $current -Now:$Now
         if ($update -and (Test-PackageManaged $exe)) {
             Write-Note $state "Spicetify $update is out, but yours was installed by a package manager. Upgrade it there and it will be re-applied automatically."
             $update = $null
@@ -494,6 +521,7 @@ function Invoke-Updater([switch]$Now) {
         if ($update -and -not $Now -and (Test-BackingOff $state $updateKey)) { $update = $null }
 
         $apps = Get-AppsState $spotify.Apps
+        if ($Apply -and $apps -ne 'Applied') { $state.AppliedFingerprint = ''; $state.WaitForSupport = $false }   # undo a restore
         $with = Get-IniValue $spotify.Config 'Backup' 'with'
         $patchReason = $null
         $leaveStock = $false   # Spotify stays unpatched; only Spicetify itself may be updated
@@ -514,7 +542,7 @@ function Invoke-Updater([switch]$Now) {
         }
         $tooNew = Test-SpotifyTooNew $state $spotify
         $limits = "Spotify $($spotify.Version) is newer than Spicetify supports (up to $($state.LatestMaxSpotify))"
-        if ($tooNew -and $patchReason -and $apps -ne 'Applied' -and $settings.WhenSpotifyIsTooNew -eq 'WaitForSupport') {
+        if ($tooNew -and -not $Apply -and $patchReason -and $apps -ne 'Applied' -and ($state.WaitForSupport -or $settings.WhenSpotifyIsTooNew -eq 'WaitForSupport')) {
             Write-Note $state "$limits. Leaving it unpatched until a release supports it."
             $leaveStock = $true
             $patchReason = $null
@@ -522,7 +550,7 @@ function Invoke-Updater([switch]$Now) {
             Write-Log "$limits. If it looks broken, run: spicetify restore" 'WARN'
             $state.WarnedFor = $limits
         }
-        $advice = if ($tooNew) { ' This Spotify is newer than Spicetify supports; if it looks broken, run "spicetify restore".' } else { '' }
+        $advice = if ($tooNew) { ' This Spotify is newer than Spicetify supports. If it looks wrong, you can put normal Spotify back.' } else { '' }
 
         $patchKey = "patch|$($spotify.Fingerprint)|$current"
         if ($patchReason -and -not $Now -and (Test-BackingOff $state $patchKey)) { $patchReason = $null }
@@ -551,10 +579,11 @@ function Invoke-Updater([switch]$Now) {
             }
             if (-not $Now -and (Get-Date).Ticks -lt [long]$state.PrefsWaitTicks) {
                 Write-Note $state "$patchReason. Waiting for its first launch to finish."
+                $script:Pending = $true
                 return
             }
         }
-        if (-not (Test-SpotifySettled $spotify)) { Write-Note $state 'Spotify is being installed or updated; waiting.'; return }
+        if (-not (Test-SpotifySettled $spotify)) { $script:Pending = $true; Write-Note $state 'Spotify is being installed or updated; waiting.'; return }
 
         $staged = $null
         if ($update) {
@@ -576,6 +605,7 @@ function Invoke-Updater([switch]$Now) {
                 default         { $false }
             }
             if (-not $ok) {
+                $script:Pending = $true
                 $what = if ($update) { "Spicetify $update is ready" } else { $patchReason }
                 Write-Note $state "$what. Waiting until Spotify is $(if ($settings.WhenSpotifyIsRunning -eq 'RestartIfIdle') { 'paused or closed' } else { 'closed' })."
                 return
@@ -596,7 +626,7 @@ function Invoke-Updater([switch]$Now) {
                     if (-not $leaveStock) { Invoke-Patch $state $spotify $exe }
                     Clear-Failure $state $updateKey
                     Write-Log "Spicetify is now $update."
-                    Show-Notification "Spicetify updated to $update" $(if ($leaveStock) { 'Spotify was left unpatched.' } else { "Your customizations are applied.$advice" })
+                    Show-Notification "Spicetify updated to $update" $(if ($leaveStock) { 'Spotify was left unpatched.' } else { "Your customizations are applied.$advice" }) -OfferRestore:($tooNew -and -not $leaveStock)
                     Remove-Item -LiteralPath $rollback, (Join-Path $DataDir 'staging') -Recurse -Force -ErrorAction Ignore
                     return
                 } catch {
@@ -614,7 +644,7 @@ function Invoke-Updater([switch]$Now) {
             try {
                 Invoke-Patch $state $spotify $exe
                 Clear-Failure $state $patchKey
-                Show-Notification 'Spicetify is back' "Applied to Spotify $($spotify.Version).$advice"
+                Show-Notification 'Spicetify is back' "Applied to Spotify $($spotify.Version).$advice" -OfferRestore:$tooNew
             } catch {
                 Write-Log $_.Exception.Message 'ERROR'
                 Restore-StockSpotify $state $spotify $exe
@@ -626,40 +656,135 @@ function Invoke-Updater([switch]$Now) {
     } finally { if (-not $Preview) { Save-State $state } }
 }
 
+#region Restore
+
+# Always asks: the button works through a link type that a web page could also open.
+function Confirm-Restore([string]$Text) {
+    Add-Type -AssemblyName System.Windows.Forms
+    $owner = New-Object Windows.Forms.Form -Property @{ TopMost = $true }
+    try { [Windows.Forms.MessageBox]::Show($owner, $Text, $AppName, 'YesNo', 'Question') -eq 'Yes' } finally { $owner.Dispose() }
+}
+
+function Invoke-Restore {
+    $state = Get-State
+    try {
+        $exe = Find-Spicetify
+        $spotify = Get-Spotify
+        if (-not $exe -or -not $spotify.Installed -or (Get-AppsState $spotify.Apps) -ne 'Applied') {
+            Write-Log 'Restore: Spicetify is not applied, so there is nothing to undo.'
+            Show-Notification 'Nothing to restore' 'Spicetify is not applied to Spotify right now.'
+            return
+        }
+        $tooNew = Test-SpotifyTooNew $state $spotify
+        $until = if ($tooNew) { "Spicetify supports Spotify $($spotify.Version)" } else { 'the next Spotify update' }
+        if (-not (Confirm-Restore "Put normal Spotify back?`n`nSpotify will close and reopen without your themes and extensions. They are kept, and StaySpicy will apply them again after $until.")) { return }
+
+        $running = @(Get-SpotifyProcess $spotify).Count -gt 0
+        try {
+            Repair-BackupLabel $state $spotify
+            if ($running) { Stop-Spotify $spotify }
+            $r = Invoke-Spicetify $exe @('-n', 'restore')
+            if ($r.ExitCode -ne 0 -or (Get-AppsState $spotify.Apps) -ne 'Stock') {
+                $r.Lines | Select-Object -Last 15 | ForEach-Object { Write-Log "  spicetify: $_" 'WARN' }
+                throw 'Spicetify could not restore Spotify. Reinstalling Spotify will fix it.'
+            }
+            $state.AppliedFingerprint = $spotify.Fingerprint   # so stock Spotify is left alone...
+            if ($tooNew) { $state.AppliedFingerprint = ''; $state.WaitForSupport = $true }   # ...or only until it is supported
+            Write-Log "Restored normal Spotify at your request, until $until."
+            Show-Notification 'Normal Spotify is back' "StaySpicy will apply Spicetify again after $until."
+        } catch {
+            Write-Log "Restore failed: $($_.Exception.Message)" 'ERROR'
+            Show-Notification 'Spotify was not restored' $_.Exception.Message
+        } finally {
+            if ($running -and -not (Get-SpotifyProcess $spotify)) { Start-Spotify $spotify }
+        }
+    } finally { Save-State $state }
+}
+
+#endregion
+
 #region Install, uninstall, status
 
-function New-UpdaterTask([string]$Script, [int]$Minutes = 5) {
-    # conhost --headless keeps a console window from flashing up on every run.
-    $action = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\conhost.exe" -Argument (
-        '--headless "{0}\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{1}"' -f $env:WINDIR, $Script)
-    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $Minutes)
-    $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+# conhost --headless keeps a console window from flashing up.
+function Get-HeadlessArguments([string]$Script, [string]$Switch) {
+    '--headless "{0}\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{1}" -{2}' -f $env:WINDIR, $Script, $Switch
+}
+
+function New-UpdaterTask([string]$Script, [int]$Minutes = 360) {
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $action = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\conhost.exe" -Argument (Get-HeadlessArguments $Script 'KeepTrying')
+    $atLogon = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $atLogon.Delay = 'PT1M'   # let the network and Spotify start first
+    $repeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $Minutes)
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
-        -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
-    New-ScheduledTask -Action $action -Trigger $trigger -Principal $principal -Settings $set `
+        -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Days 1)
+    New-ScheduledTask -Action $action -Trigger $repeat, $atLogon -Principal $principal -Settings $set `
         -Description 'Updates Spicetify and re-applies it after Spotify updates.'
 }
 
+function Join-PathList([string]$List, [string]$Dir) {
+    if (@($List -split ';' | ForEach-Object { $_.TrimEnd('\') }) -contains $Dir) { return $List }
+    (@($List.TrimEnd(';'), $Dir) | Where-Object { $_ }) -join ';'
+}
+
+# Makes the "spicetify" command work in new terminals. Reads the raw value, so entries such as
+# %USERPROFILE%\bin are kept as they are.
+function Add-ToUserPath([string]$Dir) {
+    $old = (Get-Item -LiteralPath 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    $new = Join-PathList $old $Dir
+    if ($new -eq $old) { return }
+    Set-ItemProperty -LiteralPath 'HKCU:\Environment' -Name Path -Value $new -Type ExpandString
+    [Environment]::SetEnvironmentVariable('StaySpicyRefresh', $null, 'User')   # tells Windows that variables changed
+}
+
+# Same place and layout as Spicetify's own installer.
+function Install-Spicetify {
+    Write-Log 'Spicetify is not installed; installing it.'
+    $state = Get-State
+    Set-LatestRelease $state (Get-LatestRelease)
+    $staged = Get-StagedRelease $state
+    $target = Join-Path $env:LOCALAPPDATA 'spicetify'
+    New-Item -ItemType Directory -Path $target -Force | Out-Null
+    # The exe goes last: without it, an interrupted copy still counts as "not installed".
+    Copy-Item -Path (Join-Path $staged '*') -Destination $target -Recurse -Force -Exclude 'spicetify.exe'
+    Copy-Item -LiteralPath (Join-Path $staged 'spicetify.exe') -Destination $target -Force
+    Add-ToUserPath $target
+    Remove-Item -LiteralPath (Join-Path $DataDir 'staging') -Recurse -Force -ErrorAction Ignore
+    Save-State $state
+    Write-Log "Installed Spicetify $($state.LatestVersion)."
+}
+
 function Install-Updater {
-    if (-not (Find-Spicetify)) { throw 'Spicetify is not installed yet. Install it from https://spicetify.app first, then run this again.' }
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
-    $script = Join-Path $DataDir 'StaySpicy.ps1'
+    if (-not (Find-Spicetify)) {
+        try { Install-Spicetify } catch { throw "Spicetify could not be installed: $($_.Exception.Message)" }
+    }
+    $script = $InstalledPath
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue   # an older copy may be waiting to retry
     if ($SourceScript -ne $script) { Copy-Item -LiteralPath $SourceScript -Destination $script -Force }
     Unblock-File -LiteralPath $script
     $settings = Get-Settings   # existing choices, plus defaults for anything new
     $settings | ConvertTo-Json | Set-Content -LiteralPath $SettingsPath -Encoding UTF8
-    $minutes = [Math]::Max(1, [Math]::Min(1440, [int]$settings.CheckEveryMinutes))
+    $hours = [Math]::Max(0.25, [Math]::Min(24, [double]$settings.CheckEveryHours))
     New-Item -Path $ToastKey -Force | Out-Null   # gives notifications the right name
     Set-ItemProperty -LiteralPath $ToastKey -Name DisplayName -Value $AppName
-    Register-ScheduledTask -TaskName $TaskName -InputObject (New-UpdaterTask $script $minutes) -Force | Out-Null
-    Write-Log "Installed version $Version. Checking every $minutes minute(s)."
+    # Lets the notification's Restore button start this script. It never uses the link's contents.
+    New-Item -Path "$ProtocolKey\shell\open\command" -Force | Out-Null
+    Set-ItemProperty -LiteralPath $ProtocolKey -Name '(default)' -Value "URL:$AppName"
+    Set-ItemProperty -LiteralPath $ProtocolKey -Name 'URL Protocol' -Value ''
+    Set-ItemProperty -LiteralPath "$ProtocolKey\shell\open\command" -Name '(default)' -Value (
+        "`"$env:WINDIR\System32\conhost.exe`" " + (Get-HeadlessArguments $script 'Restore'))
+    Register-ScheduledTask -TaskName $TaskName -InputObject (New-UpdaterTask $script ($hours * 60)) -Force | Out-Null
+    Write-Log "Installed version $Version. Checking at logon and every $hours hour(s)."
 }
 
 function Uninstall-Updater {
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
     }
-    if (Test-Path -LiteralPath $ToastKey) { Remove-Item -LiteralPath $ToastKey -Recurse -Force }
+    foreach ($key in $ToastKey, $ProtocolKey) { if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force } }
     if (Test-Path -LiteralPath $DataDir) { Remove-Item -LiteralPath $DataDir -Recurse -Force }
     Write-Host 'StaySpicy removed. Spicetify itself was not changed.'
 }
@@ -688,6 +813,29 @@ function Test-Elevated {
     ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+# Only one copy works at a time.
+function Invoke-Locked([int]$WaitMs, [scriptblock]$Action) {
+    $mutex = New-Object Threading.Mutex $false, "Local\$AppName"
+    $owned = $false
+    try { $owned = $mutex.WaitOne($WaitMs) } catch [Threading.AbandonedMutexException] { $owned = $true }
+    if (-not $owned) { Write-Host 'StaySpicy is already busy; try again in a moment.'; return }
+    try { & $Action } finally { $mutex.ReleaseMutex() }
+}
+
+function Wait-BeforeRetry { Start-Sleep -Seconds ($RetryMinutes * 60) }
+
+# Checks are hours apart, so when something has to wait (music playing, no network yet) stay
+# around until it is done. The lock is free in between, so other commands still work.
+function Start-PatientCheck {
+    while ($true) {
+        $script:Pending = $false
+        Invoke-Locked 0 { Invoke-Updater }
+        if (-not $script:Pending) { return }
+        Wait-BeforeRetry
+        if (-not (Test-Path -LiteralPath $InstalledPath)) { return }   # uninstalled meanwhile
+    }
+}
+
 # Dot-sourcing loads the functions without running anything (used by the tests).
 if ($MyInvocation.InvocationName -eq '.') { return }
 
@@ -696,16 +844,12 @@ try {
     # Spicetify refuses to run elevated: files it writes that way leave Spotify with a black window.
     if (Test-Elevated) { throw 'Do not run this as administrator. Use a normal PowerShell window.' }
 
-    $mutex = New-Object Threading.Mutex $false, "Local\$AppName"
-    $owned = $false
-    try { $owned = $mutex.WaitOne($(if ($Install -or $Uninstall -or $Now) { 120000 } else { 0 })) }
-    catch [Threading.AbandonedMutexException] { $owned = $true }
-    if (-not $owned) { Write-Host 'Another check is already running.'; exit 0 }
-    try {
-        if ($Uninstall) { Uninstall-Updater }
-        elseif ($Install) { Install-Updater; Invoke-Updater -Now }
-        else { Invoke-Updater -Now:($Now -or $Preview) }
-    } finally { $mutex.ReleaseMutex() }
+    if ($Uninstall) { Invoke-Locked 120000 { Uninstall-Updater } }
+    elseif ($Install) { Invoke-Locked 120000 { Install-Updater; Invoke-Updater -Now } }
+    elseif ($Restore) { Invoke-Locked 120000 { Invoke-Restore } }
+    elseif ($Apply) { Invoke-Locked 120000 { Invoke-Updater -Now -Apply } }
+    elseif ($KeepTrying) { Start-PatientCheck }
+    else { Invoke-Locked $(if ($Now) { 120000 } else { 0 }) { Invoke-Updater -Now:($Now -or $Preview) } }
     exit 0
 } catch {
     if ($Install -or $Uninstall) { Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red }

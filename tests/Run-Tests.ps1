@@ -1,6 +1,6 @@
 # Runs every test group in parallel, each in its own temporary profile. Takes under a minute.
 #   -SkipDesktop  leaves out the groups that need a normal, non-administrator desktop session
-#                 (11, 15: a Spotify window, 14, 18: scheduled tasks). CI uses this.
+#                 (11, 15, 21: a Spotify window, 14, 18: scheduled tasks). CI uses this.
 param([switch]$SkipDesktop)
 $ErrorActionPreference = 'Stop'
 $script = Join-Path (Split-Path -Parent $PSScriptRoot) 'StaySpicy.ps1'
@@ -9,8 +9,8 @@ $logs = Join-Path ([IO.Path]::GetTempPath()) ('stayspicy-logs-' + [guid]::NewGui
 New-Item -ItemType Directory $logs | Out-Null
 
 # Groups that build on each other stay together (2 and 3 need 1, 14 needs 13).
-$groups = @('1,2,3', '4,5', '6,7', '8', '9,10,12', '16', '17')
-if ($SkipDesktop) { $groups += '13' } else { $groups += '11', '13,14', '15', '18' }
+$groups = @('1,2,3', '4,5', '6,7', '8', '9,10,12', '16', '17', '19', '22')
+if ($SkipDesktop) { $groups += '13' } else { $groups += '11', '13,14', '15', '18', '21' }
 
 $jobs = foreach ($g in $groups) {
     $log = Join-Path $logs ($g -replace ',', '-')

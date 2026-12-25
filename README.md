@@ -2,11 +2,11 @@
 
 Spotify updates wipe out [Spicetify](https://spicetify.app). This puts it back automatically, and keeps Spicetify itself up to date. For Windows 10 and 11.
 
-It is one PowerShell script run by a scheduled task every 5 minutes. There is no window and no tray icon, and it doesn't need administrator rights.
+It is one PowerShell script run by a scheduled task when you log on and every 6 hours. There is no window and no tray icon, and it doesn't need administrator rights.
 
 ## Install
 
-You need Spicetify already installed, and Spotify from [spotify.com](https://www.spotify.com/download/windows/) (the Microsoft Store version isn't supported).
+You need Spotify from [spotify.com](https://www.spotify.com/download/windows/) (the Microsoft Store version isn't supported), opened at least once. If Spicetify is missing, StaySpicy installs the newest version; if it is old, StaySpicy updates it.
 
 Open PowerShell (not as administrator) and run:
 
@@ -30,11 +30,11 @@ powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\StaySpicy\StaySpicy.
 ## What it does
 
 - **Spotify updated itself:** re-applies Spicetify.
-- **New Spicetify release:** checks every 6 hours, downloads it from Spicetify's GitHub, verifies the SHA-256 checksum, installs and re-applies it.
-- **Music is playing:** waits until you pause or close Spotify, then closes, patches and reopens it. This works while Spotify is in the tray too; if Windows can't tell whether it is playing, it waits.
-- **Spotify is newer than Spicetify supports:** warns you, and either tries anyway or waits for support, whichever you choose.
+- **New Spicetify release:** downloads it from Spicetify's GitHub, verifies the SHA-256 checksum, installs and re-applies it.
+- **Music is playing:** waits until you pause or close Spotify, then closes, patches and reopens it. It looks every 5 minutes while it is waiting. This works while Spotify is in the tray too; if Windows can't tell whether it is playing, it waits.
+- **Spotify is newer than Spicetify supports:** warns you, and either tries anyway or waits for support, whichever you choose. The notification has a **Restore Spotify** button that puts normal Spotify back until Spicetify supports it.
 - **The new Spicetify can't patch your Spotify:** goes back to the previous release.
-- **Nothing can patch your Spotify yet:** leaves it unpatched but working, and retries after 1, 2, 4... up to 24 hours.
+- **Nothing can patch your Spotify yet:** leaves it unpatched but working, and tries again at later checks, at most a day apart.
 - **You ran `spicetify restore` yourself:** leaves Spotify alone until its next update.
 
 You get a Windows notification when something was applied, updated or failed.
@@ -50,8 +50,7 @@ Edit `%LOCALAPPDATA%\StaySpicy\settings.json`. Changes apply on the next check.
 | `WhenSpotifyIsRunning` | `RestartIfIdle` (default), `WaitUntilClosed`, or `AlwaysRestart`, which also interrupts music |
 | `WhenSpotifyIsTooNew` | `TryAnyway` (default), or `WaitForSupport` to leave Spotify unpatched until a Spicetify release supports it |
 | `UpdateSpicetify` | `true` (default), or `false` to only re-apply the version you have |
-| `UpdateCheckHours` | hours between checks for a new Spicetify release (default 6) |
-| `CheckEveryMinutes` | minutes between checks of Spotify (default 5); install again after changing it |
+| `CheckEveryHours` | hours between checks (default 6, from 0.25 to 24); install again after changing it |
 | `Notifications` | `true` (default) or `false` |
 
 ## If something looks wrong
@@ -62,9 +61,11 @@ Edit `%LOCALAPPDATA%\StaySpicy\settings.json`. Changes apply on the next check.
 powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\StaySpicy\StaySpicy.ps1" -Status   # current state and recent log
 powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\StaySpicy\StaySpicy.ps1" -Now      # check right away
 powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\StaySpicy\StaySpicy.ps1" -Preview  # show what a check would do, change nothing
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\StaySpicy\StaySpicy.ps1" -Restore  # put normal Spotify back (asks first)
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\StaySpicy\StaySpicy.ps1" -Apply    # apply Spicetify now, also after a restore
 ```
 
-- **Spotify is blank or broken after an update:** Spotify is probably newer than Spicetify supports. Run `spicetify restore` to get normal Spotify back.
+- **Spotify is blank or broken after an update:** Spotify is probably newer than Spicetify supports. Click **Restore Spotify** in the notification, or run the `-Restore` command above, to get normal Spotify back.
 - **"Reinstall Spotify" in the log:** Spicetify's backup of the original files is missing or belongs to another version. Reinstall Spotify over the top.
 - **Installed Spicetify with winget, Scoop or Chocolatey:** upgrade it there. This tool won't replace those files, but it still re-applies Spicetify afterwards.
 

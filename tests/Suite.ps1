@@ -69,7 +69,9 @@ $script:offer = '2.46.5'; $script:hash = $goodHash; $script:apiDown = $false; $s
 function Get-LatestRelease { if ($script:apiDown) { throw 'offline' }; [pscustomobject]@{Version=$script:offer;Url='x';Sha256=$script:hash;MaxSpotify=$script:max} }
 # Never read the real media controls or pop up real notifications while testing.
 function Get-MediaState { $script:media }
-function Show-Notification($Title, $Text) { $script:toasts += "$Title | $Text" }
+function Show-Notification($Title, $Text, [switch]$OfferRestore) { $script:toasts += "$Title | $Text$(if ($OfferRestore) { ' [Restore]' })" }
+# Never show the real question either.
+function Confirm-Restore($Text) { $script:asked = $Text; $script:answer }
 $script:media = 'Unknown'; $script:max = ''; $script:toasts = @()
 function Save-ReleaseAsset($Url,$OutFile) { $script:downloads++; Copy-Item "$bin\new.zip" $OutFile }
 
@@ -247,7 +249,7 @@ Check 'same version, extra build number: supported' ((Get-Content $LogPath -Raw)
 Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; Run; Run
 Check 'default: patched' ((Get-AppsState "$spot\Apps") -eq 'Applied')
 Check 'warned once' (@(Select-String -Path $LogPath -Pattern 'newer than').Count -eq 1)
-Check 'notification says how to undo' ($script:toasts[-1] -match 'spicetify restore')
+Check 'notification says how to undo' ($script:toasts[-1] -match '\[Restore\]')
 Reset; Run; Set-Content $SettingsPath '{"WhenSpotifyIsTooNew":"WaitForSupport"}'; Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; $script:max = '1.3.8'; Skip-Hours 7; Run; Run
 Check 'WaitForSupport: left alone' ((Get-AppsState "$spot\Apps") -eq 'Mixed')
 $script:offer = '2.46.7'; $script:max = '1.3.9'; Skip-Hours 7; Run
@@ -285,7 +287,7 @@ foreach ($pair in @(
 New-Item -ItemType Directory "$root\pkg", $home2 -Force | Out-Null
 [IO.File]::WriteAllText("$root\pkg\StaySpicy.ps1", $text, (New-Object Text.UTF8Encoding $true))
 Compress-Archive "$root\pkg\*" "$root\StaySpicy-0.0.1.zip" -Force
-Set-Content "$home2\settings.json" '{"Notifications":false,"CheckEveryMinutes":7}'
+Set-Content "$home2\settings.json" '{"Notifications":false,"CheckEveryHours":7}'
 $script:digest = 'sha256:' + ('0' * 64)
 function Invoke-RestMethod { [pscustomobject]@{ assets = @([pscustomobject]@{ name = 'StaySpicy-0.0.1.zip'; digest = $script:digest; browser_download_url = 'x' }) } }
 function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing, $Headers) { Copy-Item "$root\StaySpicy-0.0.1.zip" $OutFile }
@@ -296,23 +298,95 @@ try {
   $script:digest = 'sha256:' + (Get-FileHash "$root\StaySpicy-0.0.1.zip").Hash.ToLower()
   Invoke-Expression $oneLine | Out-Null
   $task = Get-ScheduledTask -TaskName $testTask -ea Ignore
-  Check 'task registered with chosen interval' ($task -and $task.Triggers[0].Repetition.Interval -eq 'PT7M')
+  Check 'task registered with chosen interval' ($task -and $task.Triggers[0].Repetition.Interval -eq 'PT7H')
+Check 'also runs at logon' (@($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' }).Count -eq 1)
+$link = 'HKCU:\Software\Classes\stayspicytest'; $command = (Get-ItemProperty "$link\shell\open\command" -ea Ignore).'(default)'
+Check 'restore button opens the installed script, ignoring the link text' ($command -like "*$home2\StaySpicy.ps1*-Restore" -and $command -notmatch '%')
   Check 'installed and patched straight away' ((Test-Path "$home2\StaySpicy.ps1") -and (Patched) -eq '2.46.5')
   Check 'existing settings kept, new ones added' ((Get-Content "$home2\settings.json" -Raw | ConvertFrom-Json).Notifications -eq $false -and (Get-Content "$home2\settings.json" -Raw) -match 'WhenSpotifyIsTooNew')
   Check 'notification name registered' ((Get-ItemProperty $key -ea Ignore).DisplayName -eq 'StaySpicyTest')
   Check 'download cleaned up' (-not (Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'stayspicy-install-*'))
+  $s = Get-Content "$home2\state.json" -Raw | ConvertFrom-Json; $s.NextCheckTicks = (Get-Date).AddDays(1).Ticks; $s | ConvertTo-Json -Depth 4 | Set-Content "$home2\state.json" -Encoding UTF8
   Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; Start-ScheduledTask -TaskName $testTask
   $end = (Get-Date).AddSeconds(40); do { Start-Sleep 1 } until ((Get-AppsState "$spot\Apps") -eq 'Applied' -or (Get-Date) -gt $end)
   Check 'Task Scheduler run re-applied after an update' ((Get-AppsState "$spot\Apps") -eq 'Applied')
   $end = (Get-Date).AddSeconds(15); while ((Get-ScheduledTask -TaskName $testTask).State -eq 'Running' -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 500 }
   Check 'task finished cleanly' ((Get-ScheduledTaskInfo -TaskName $testTask).LastTaskResult -eq 0)
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$home2\StaySpicy.ps1" -Uninstall | Out-Null
-  Check 'uninstall removes task, files and name' (-not (Get-ScheduledTask -TaskName $testTask -ea Ignore) -and -not (Test-Path $home2) -and -not (Test-Path $key))
+  Check 'uninstall removes task, files and name' (-not (Get-ScheduledTask -TaskName $testTask -ea Ignore) -and -not (Test-Path $home2) -and -not (Test-Path $key) -and -not (Test-Path $link))
   Check 'uninstall leaves Spicetify applied' ((Live) -eq '2.46.5' -and (Get-AppsState "$spot\Apps") -eq 'Applied')
 } finally {
   if (Get-ScheduledTask -TaskName $testTask -ea Ignore) { Unregister-ScheduledTask -TaskName $testTask -Confirm:$false }
-  if (Test-Path $key) { Remove-Item $key -Recurse -Force }
+  foreach ($k in $key, 'HKCU:\Software\Classes\stayspicytest') { if (Test-Path $k) { Remove-Item $k -Recurse -Force } }
 }
+}
+
+if ($Group -contains 19) {
+'19. Restore prompt'
+Reset; $script:max = '1.3.8'; Run; Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; Run
+$script:answer = $false; Invoke-Restore 6>$null
+Check 'answering No changes nothing' ((Get-AppsState "$spot\Apps") -eq 'Applied' -and $script:asked -match 'supports Spotify 1.3.9')
+$script:answer = $true; Invoke-Restore 6>$null
+Check 'answering Yes restores' ((Get-AppsState "$spot\Apps") -eq 'Stock')
+Run; Check 'stays restored while unsupported' ((Get-AppsState "$spot\Apps") -eq 'Stock')
+$script:max = '1.3.9'; $script:offer = '2.46.7'; Skip-Hours 2; Run
+Check 'comes back once supported' ((Patched) -eq '2.46.7')
+Reset; Run; Invoke-Restore 6>$null; Run
+Check 'supported Spotify: stays restored' ((Get-AppsState "$spot\Apps") -eq 'Stock')
+Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'; Run
+Check 'supported Spotify: back after its next update' ((Get-AppsState "$spot\Apps") -eq 'Applied')
+Set-Prefs '1.3.9.200.other'; Invoke-Restore 6>$null
+Check 'works despite a stale backup label' ((Get-AppsState "$spot\Apps") -eq 'Stock')
+$script:asked = ''; Invoke-Restore 6>$null
+Check 'nothing to restore: does not ask' ($script:asked -eq '' -and $script:toasts[-1] -match 'Nothing to restore')
+
+'20. Keeps trying between the six-hourly checks'
+Reset; Run; Copy-Item $Script $InstalledPath; $script:waits = 0
+function Wait-BeforeRetry { $script:waits++; if ($script:waits -eq 2) { $script:apiDown = $false } }
+Start-PatientCheck 6>$null; Check 'nothing to do: exits at once' ($script:waits -eq 0)
+$script:apiDown = $true; $script:offer = '2.46.7'; Skip-Hours 2; Start-PatientCheck 6>$null
+Check 'offline at logon: updates once online' ($script:waits -eq 2 -and (Live) -eq '2.46.7')
+function Wait-BeforeRetry { $script:waits++; Remove-Item $InstalledPath }
+$script:apiDown = $true; $script:waits = 0; Skip-Hours 2; Start-PatientCheck 6>$null
+Check 'stops when uninstalled' ($script:waits -eq 1)
+}
+
+if ($Group -contains 21) {
+'21. Keeps trying while music plays'
+Reset; Run; Copy-Item $Script $InstalledPath; Update-SpotifyFake; Set-Prefs '1.3.9.200.gdef'
+$script:media = 'Playing'; Start-Fake 'Artist - Song'; $script:waits = 0
+function Wait-BeforeRetry { $script:waits++; if ($script:waits -eq 2) { Stop-Fake } }
+Start-PatientCheck 6>$null
+Check 'patched as soon as Spotify was free' ($script:waits -eq 2 -and (Get-AppsState "$spot\Apps") -eq 'Applied')
+}
+
+if ($Group -contains 22) {
+'22. Installing when Spicetify is missing'
+# Leave the real PATH, registry and Task Scheduler alone.
+function Add-ToUserPath($Dir) { $script:pathAdded = $Dir }
+function New-Item { if ("$args" -notmatch 'HKCU:') { Microsoft.PowerShell.Management\New-Item @args } }
+function Set-ItemProperty {}
+function Stop-ScheduledTask {}
+function Register-ScheduledTask { $script:registered = $true }
+$SourceScript = $Script; $script:pathAdded = ''; $script:registered = $false
+Reset; Remove-Item $live -Recurse -Force; Remove-Item $DataDir -Recurse -Force -ea Ignore
+$script:offer = '2.46.7'; $script:hash = '0' * 64; $failed = ''
+try { Install-Updater 6>$null } catch { $failed = "$_" }
+Check 'bad download: nothing installed' ($failed -match 'Checksum mismatch' -and -not (Test-Path "$live\spicetify.exe") -and -not $script:registered)
+$script:hash = $goodHash; Install-Updater 6>$null
+Check 'newest Spicetify installed' ((Live) -eq '2.46.7' -and (Test-Path "$live\jsHelper\wrapper.js"))
+Check 'added to PATH, task registered' ($script:pathAdded -eq $live -and $script:registered)
+Run -Now; Check 'Spotify patched' ((Patched) -eq '2.46.7')
+$n = $script:downloads; Install-Updater 6>$null; Check 'already there: not downloaded again' ($script:downloads -eq $n)
+Reset; $script:offer = '2.46.7'; Install-Updater 6>$null; Run -Now
+Check 'old Spicetify: updated on install' ((Live) -eq '2.46.7' -and (Patched) -eq '2.46.7')
+Check 'PATH entry added once, others untouched' ((Join-PathList '%USERPROFILE%\bin;C:\x;' 'C:\s') -eq '%USERPROFILE%\bin;C:\x;C:\s' -and (Join-PathList 'C:\a;C:\s\' 'C:\s') -eq 'C:\a;C:\s\' -and (Join-PathList '' 'C:\s') -eq 'C:\s')
+
+'23. Undoing a restore'
+Reset; $script:max = '1.3.7'; Run; $script:answer = $true; Invoke-Restore 6>$null; Run -Now
+Check 'plain check respects the restore' ((Get-AppsState "$spot\Apps") -eq 'Stock')
+Invoke-Updater -Now -Apply 6>$null; Check '-Apply brings Spicetify back' ((Patched) -eq '2.46.5')
+$n = @(Calls).Count; Invoke-Updater -Now -Apply 6>$null; Check '-Apply when applied does nothing' (@(Calls).Count -eq $n)
 }
 } finally {
   Stop-Fake

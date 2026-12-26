@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="96" alt="">
+
 # StaySpicy
 
 **Spicetify that keeps working.** Spotify updates break [Spicetify](https://spicetify.app). StaySpicy fixes that by itself, so your themes and extensions stay.

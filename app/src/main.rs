@@ -597,28 +597,9 @@ impl eframe::App for App {
     }
 }
 
-/// A green dot with a white tick mark, drawn here so there is no image file to load.
+/// Made from `icon-small.svg`, which stays readable in the title bar.
 fn icon() -> egui::IconData {
-    const SIZE: i32 = 64;
-    let near = |x: f32, y: f32, a: (f32, f32), b: (f32, f32)| {
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let t = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-        (x - a.0 - t * dx).hypot(y - a.1 - t * dy) < 4.5
-    };
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
-            let tick = near(x, y, (19.0, 33.0), (28.0, 42.0)) || near(x, y, (28.0, 42.0), (45.0, 23.0));
-            let inside = (x - 32.0).hypot(y - 32.0) < 30.0;
-            rgba.extend(match (inside, tick) {
-                (true, true) => [255, 255, 255, 255],
-                (true, false) => [46, 160, 90, 255],
-                _ => [0, 0, 0, 0],
-            });
-        }
-    }
-    egui::IconData { rgba, width: SIZE as u32, height: SIZE as u32 }
+    eframe::icon_data::from_png_bytes(include_bytes!("icon.png")).expect("icon.png is a valid picture")
 }
 
 fn main() -> eframe::Result {

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#383838"/><stop offset="1" stop-color="#0d0d0d"/></linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity=".05"/><stop offset="1" stop-color="#fff" stop-opacity=".08"/></linearGradient>
+    <linearGradient id="loop" x1="0" y1="8" x2="0" y2="56" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#4bf386"/><stop offset=".5" stop-color="#1ed760"/><stop offset="1" stop-color="#0c8f3c"/></linearGradient>
+    <radialGradient id="flesh" cx="42" cy="29" r="36" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#ff8259"/><stop offset=".35" stop-color="#ff4a30"/><stop offset=".72" stop-color="#d9240f"/><stop offset="1" stop-color="#8d1206"/></radialGradient>
+    <linearGradient id="stem" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#c4cfc7"/></linearGradient>
+    <filter id="drop" x="-30%" y="-30%" width="160%" height="170%"><feDropShadow dx="0" dy="1.300" stdDeviation="1.200" flood-color="#000" flood-opacity=".6"/></filter>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation=".7"/></filter>
+    <clipPath id="body"><path d="M35 24 C48 21 55 30 51 42 C47 53 33 58 13 55 C26 50 29 43 28 34 C27.600 28 30 25.200 35 24 Z"/></clipPath>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#tile)"/>
+  <rect x="2.500" y="2.500" width="59" height="59" rx="14.500" fill="none" stroke="url(#edge)"/>
+  <g filter="url(#drop)">
+    <path d="M45.400 16.700 A20.500 20.500 0 1 0 52.300 35" fill="none" stroke="url(#loop)" stroke-width="5" stroke-linecap="round"/>
+    <path d="M53.600 11.200 L53.200 26 L41.200 22.300 Z" fill="url(#loop)" stroke="url(#loop)" stroke-width="1.500" stroke-linejoin="round"/>
+  </g>
+  <g transform="translate(10.800 13.600) scale(.6)" filter="url(#drop)">
+    <path d="M35 24 C48 21 55 30 51 42 C47 53 33 58 13 55 C26 50 29 43 28 34 C27.600 28 30 25.200 35 24 Z" fill="url(#flesh)"/>
+    <g clip-path="url(#body)">
+      <path d="M53 34 C52 48 38 60 12 57" fill="none" stroke="#5e0900" stroke-opacity=".5" stroke-width="6" filter="url(#soft)"/>
+      <path d="M33.500 29.500 C32.500 36 33 43 27.500 49" fill="none" stroke="#fff" stroke-opacity=".6" stroke-width="3.200" stroke-linecap="round" filter="url(#soft)"/>
+    </g>
+    <path d="M39 25 C39 19 41 15 45 13.500" fill="none" stroke="url(#stem)" stroke-width="5.500" stroke-linecap="round"/>
+  </g>
+</svg>
